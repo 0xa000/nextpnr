@@ -304,22 +304,38 @@ void XilinxPacker::pack_dram()
 
                 packed_cells.insert(cell->name);
             }
-        } else if (cs.memtype == id_RAM64X1S) {
+        } else if (cs.memtype.in(id_RAM64X1S, id_RAM32X1S)) {
+            bool m32 = cs.memtype == id_RAM32X1S;
             int z = height - 1;
             CellInfo *base = nullptr;
             for (auto cell : group.second) {
-                NPNR_ASSERT(cell->type == id_RAM64X1S); // FIXME
+                NPNR_ASSERT(cell->type == cs.memtype); // FIXME
 
                 if (z == (height - 1) || (z - 1) < 0) {
                     z = (height - 1);
                     base = nullptr;
                 }
 
-                std::vector<NetInfo *> address(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 6));
-                CellInfo *ram = create_dram_lut(cell->name.str(ctx) + "/ADDR", base, cs, address, cell->getPort(id_D),
-                                                cell->getPort(id_O), z);
-                if (cell->params.count(id_INIT))
+                NetInfo *o = cell->getPort(id_O);
+                cell->disconnectPort(id_O);
+
+                std::vector<NetInfo *> address(cs.wa.begin(),
+                                               cs.wa.begin() + std::min<size_t>(cs.wa.size(), m32 ? 5 : 6));
+                if (m32)
+                    address.push_back(ctx->nets[ctx->id("$PACKER_GND_NET")].get());
+                CellInfo *ram =
+                        create_dram_lut(cell->name.str(ctx) + "/ADDR", base, cs, address, cell->getPort(id_D), o, z);
+                if (m32) {
+                    // 32-deep contents in both halves, so the tied 6th address bit's value does not matter
+                    auto init = get_or_default(cell->params, id_INIT, Property(0, 32));
+                    Property init64(0, 64);
+                    for (int i = 0; i < 64; i++)
+                        init64.str[i] = init.str.at(i % 32);
+                    init64.update_intval();
+                    ram->params[id_INIT] = init64;
+                } else if (cell->params.count(id_INIT)) {
                     ram->params[id_INIT] = cell->params[id_INIT];
+                }
                 if (base == nullptr)
                     base = ram;
                 z--;
