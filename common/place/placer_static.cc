@@ -143,6 +143,12 @@ struct PlacerNet
 {
     NetInfo *ni;
     bool skip = false;
+    // Experiment (NPNR_STATIC_ARC_NETS): a two-pin pseudo-net for one driver->sink arc of a high-fanout net, ports
+    // = {sink, driver}; its weight is set from the sink's criticality at every timing update (0 = inactive). The
+    // weighted-average wirelength model gives a driver inside its sinks' bounding box no gradient at all, so a
+    // critical high-fanout net never pulls its driver towards the critical sinks; these arcs do.
+    bool pseudo = false;
+    float weight = 1.0f;
     RealPair b1, b0; // real bounding box
     DoublePair min_exp, x_min_exp;
     DoublePair max_exp, x_max_exp;
@@ -439,7 +445,51 @@ class StaticPlacer
                 nd.ports.at(usr.index.idx()).ref = usr.value;
             }
         }
+        if (arc_nets_enabled) {
+            arc_nets_of_cell.resize(ccells.size());
+            int real_nets = nets.size(), added = 0;
+            for (int i = 0; i < real_nets; i++) {
+                NetInfo *ni = nets.at(i).ni;
+                if (nets.at(i).skip || ni->driver.cell == nullptr)
+                    continue;
+                int fanout = ni->users.entries();
+                if (fanout < arc_min_fanout || fanout > arc_max_fanout)
+                    continue;
+                for (auto &usr : ni->users) {
+                    if (ni->driver.cell->udata == -1 && usr.cell->udata == -1)
+                        continue; // neither end moves
+                    int idx = nets.size();
+                    nets.emplace_back();
+                    auto &an = nets.back();
+                    an.ni = ni;
+                    an.pseudo = true;
+                    an.weight = 0;
+                    an.ports.resize(2);
+                    an.ports.at(0).ref = usr;
+                    an.ports.at(1).ref = ni->driver;
+                    if (usr.cell->udata != -1)
+                        arc_nets_of_cell.at(usr.cell->udata).emplace_back(idx, 0);
+                    if (ni->driver.cell->udata != -1)
+                        arc_nets_of_cell.at(ni->driver.cell->udata).emplace_back(idx, 1);
+                    added++;
+                }
+            }
+            log_info("    added %d timing arc pseudo-nets for nets with fanout %d..%d\n", added, arc_min_fanout,
+                     arc_max_fanout);
+        }
     }
+
+    // Experiment knobs for the arc pseudo-nets (see PlacerNet::pseudo)
+    const bool arc_nets_enabled = getenv("NPNR_STATIC_ARC_NETS") != nullptr;
+    const int arc_min_fanout = getenv("NPNR_STATIC_ARC_MINFO") ? atoi(getenv("NPNR_STATIC_ARC_MINFO")) : 5;
+    const int arc_max_fanout = getenv("NPNR_STATIC_ARC_MAXFO") ? atoi(getenv("NPNR_STATIC_ARC_MAXFO")) : 2000;
+    const float arc_crit_thr = getenv("NPNR_STATIC_ARC_CRIT") ? atof(getenv("NPNR_STATIC_ARC_CRIT")) : 0.5f;
+    const float arc_scale = getenv("NPNR_STATIC_ARC_SCALE") ? atof(getenv("NPNR_STATIC_ARC_SCALE")) : 1.0f;
+    // 0: every active arc carries the full weight (a fanout-128 net pulls 128x a two-pin net); 1: divided by
+    // sqrt(active arcs of the net); 2: divided by the number of active arcs (net total = one critical two-pin net)
+    const int arc_norm = getenv("NPNR_STATIC_ARC_NORM") ? atoi(getenv("NPNR_STATIC_ARC_NORM")) : 0;
+    // per movable cell (index = udata): (pseudo-net index, port index within it)
+    std::vector<std::vector<std::pair<int, int>>> arc_nets_of_cell;
 
     int add_cell(StaticRect rect, int group, RealPair pos, CellInfo *ci = nullptr)
     {
@@ -897,6 +947,12 @@ class StaticPlacer
 
     void compute_bounds(PlacerNet &net, Axis axis, bool ref)
     {
+        if (net.pseudo) {
+            auto a = cell_loc(net.ports.at(0).ref.cell, ref), b = cell_loc(net.ports.at(1).ref.cell, ref);
+            net.b0.at(axis) = std::min(a.at(axis), b.at(axis));
+            net.b1.at(axis) = std::max(a.at(axis), b.at(axis));
+            return;
+        }
         NetInfo *ni = net.ni;
         auto drv_loc = cell_loc(ni->driver.cell, ref);
         // seed with driver location
@@ -917,7 +973,7 @@ class StaticPlacer
         pool.run(2 * nets.size(), [&](int i) {
             auto &net = nets.at(i / 2);
             auto axis = (i % 2) ? Axis::Y : Axis::X;
-            if (net.skip)
+            if (net.skip || (net.pseudo && net.weight == 0))
                 return;
             net.min_exp.at(axis) = 0;
             net.x_min_exp.at(axis) = 0;
@@ -965,16 +1021,9 @@ class StaticPlacer
         if (cell->udata == -1)
             return 0;
         RealPair loc = cell_loc(cell, ref);
-        for (auto &port : cell->ports) {
-            NetInfo *ni = port.second.net;
-            if (!ni)
-                continue;
-            auto &nd = nets.at(ni->udata);
-            if (nd.skip)
-                continue;
-            auto &pd = nd.ports.at(port.second.type == PORT_OUT ? (nd.ports.size() - 1) : port.second.user_idx.idx());
-            // From Replace
-            // TODO: check these derivatives on paper
+        // From Replace
+        // TODO: check these derivatives on paper
+        auto port_grad = [&](const PlacerNet &nd, const PlacerPort &pd) {
             double d_min = 0, d_max = 0;
             if (pd.has_min_exp(axis)) {
                 double min_sum = nd.min_exp.at(axis), x_min_sum = nd.x_min_exp.at(axis);
@@ -990,6 +1039,25 @@ class StaticPlacer
                         (max_sum * max_sum);
                 NPNR_ASSERT(std::isfinite(d_max));
             }
+            return d_min - d_max;
+        };
+        if (arc_nets_enabled) {
+            for (auto &an : arc_nets_of_cell.at(cell->udata)) {
+                auto &nd = nets.at(an.first);
+                if (nd.weight == 0)
+                    continue;
+                gradient += nd.weight * port_grad(nd, nd.ports.at(an.second));
+            }
+        }
+        for (auto &port : cell->ports) {
+            NetInfo *ni = port.second.net;
+            if (!ni)
+                continue;
+            auto &nd = nets.at(ni->udata);
+            if (nd.skip)
+                continue;
+            auto &pd = nd.ports.at(port.second.type == PORT_OUT ? (nd.ports.size() - 1) : port.second.user_idx.idx());
+            double d_min_max = port_grad(nd, pd);
             float crit = 0.0;
             if (cfg.timing_driven) {
                 if (port.second.type == PORT_IN) {
@@ -1002,7 +1070,7 @@ class StaticPlacer
                 }
             }
             float weight = 1.0 + tmg_weight * std::pow(crit, tmg_exp);
-            gradient += weight * (d_min - d_max);
+            gradient += weight * d_min_max;
         }
 
         NPNR_ASSERT(std::isfinite(gradient));
@@ -1153,7 +1221,7 @@ class StaticPlacer
     {
         float hpwl = 0;
         for (auto &net : nets) {
-            if (net.skip)
+            if (net.skip || net.pseudo)
                 continue;
             // update bounding box
             compute_bounds(net, Axis::X, false);
@@ -1353,7 +1421,7 @@ class StaticPlacer
             return;
         for (auto &net : nets) {
             NetInfo *ni = net.ni;
-            if (ni->driver.cell == nullptr)
+            if (net.pseudo || ni->driver.cell == nullptr)
                 continue;
             RealPair drv_loc = cell_loc(ni->driver.cell, false);
             for (auto usr : ni->users.enumerate()) {
@@ -1371,6 +1439,28 @@ class StaticPlacer
             }
         }
         tmg.run(false);
+        if (arc_nets_enabled) {
+            int active = 0;
+            std::vector<int> active_per_net(ctx->nets.size() + 1, 0);
+            for (auto &net : nets) {
+                if (!net.pseudo)
+                    continue;
+                float crit = port_crit(CellPortKey(net.ports.at(0).ref));
+                net.weight = (crit >= arc_crit_thr) ? arc_scale * tmg_weight * std::pow(crit, tmg_exp) : 0.0f;
+                if (net.weight != 0) {
+                    active++;
+                    active_per_net.at(net.ni->udata)++;
+                }
+            }
+            if (arc_norm != 0)
+                for (auto &net : nets) {
+                    if (!net.pseudo || net.weight == 0)
+                        continue;
+                    float n = active_per_net.at(net.ni->udata);
+                    net.weight /= (arc_norm == 1) ? std::sqrt(n) : n;
+                }
+            log_info("    %d timing arc pseudo-nets active\n", active);
+        }
         if (tmg_ratio) {
             worst_ratio = 1e-3;
             for (auto &cell : ctx->cells)
