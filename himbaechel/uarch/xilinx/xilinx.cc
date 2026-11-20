@@ -28,6 +28,7 @@
 
 #include "placer_heap.h"
 #include "placer_static.h"
+#include "replicate.h"
 
 #include "timing.h"
 #include "xilinx.h"
@@ -395,6 +396,27 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     };
 }
 
+void XilinxImpl::notifyNetlistChanged()
+{
+    assign_cell_tags();
+    quiet_control_sets = true;
+    index_control_sets();
+    quiet_control_sets = false;
+}
+
+void XilinxImpl::configureReplicate(ReplicateCfg &cfg)
+{
+    // Plain logic LUTs driving O6, and plain flipflops. LUTRAM/SRL carry state; an O5-only driver would need its
+    // INIT remapped to live on a 6LUT bel; latches keep the control-set rules from applying as for FFs.
+    cfg.can_replicate = [](const CellInfo *ci, IdString port) {
+        if (ci->type == id_SLICE_LUTX)
+            return port == id_O6 && !ci->attrs.count(id_X_LUT_AS_DRAM) && !ci->attrs.count(id_X_LUT_AS_SRL);
+        if (ci->type == id_SLICE_FFX)
+            return port == id_Q && !ci->attrs.count(id_X_FF_AS_LATCH);
+        return false;
+    };
+}
+
 void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
@@ -684,7 +706,8 @@ void XilinxImpl::index_control_sets()
             ct.ff.control_set = control_sets(ctrl_set);
         }
     }
-    log_info("Indexed %d control sets.\n", int(control_sets.size()));
+    if (!quiet_control_sets)
+        log_info("Indexed %d control sets.\n", int(control_sets.size()));
 }
 
 bool XilinxImpl::is_general_routing(WireId wire) const

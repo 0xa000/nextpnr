@@ -85,6 +85,7 @@ struct TimingAnalyser
     void set_route_delay(CellPortKey port, DelayPair value);
 
     float get_criticality(CellPortKey port) const { return ports.at(port).worst_crit; }
+    bool has_port(CellPortKey port) const { return ports.count(port); }
     float get_setup_slack(CellPortKey port) const { return ports.at(port).worst_setup_slack; }
     float get_domain_setup_slack(CellPortKey port) const
     {

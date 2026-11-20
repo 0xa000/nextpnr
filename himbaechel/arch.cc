@@ -28,6 +28,7 @@
 #include "placer_heap.h"
 #include "placer_static.h"
 #include "timing_opt.h"
+#include "replicate.h"
 
 #include "router1.h"
 #include "timing.h"
@@ -294,6 +295,18 @@ bool Arch::place()
         retVal = placer1(getCtx(), Placer1Cfg(getCtx()));
     } else {
         log_error("Himbächel architecture does not support placer '%s'\n", placer.c_str());
+    }
+    // Experiment: env NPNR_REPLICATE runs timing-driven driver replication (replicate.cc) on the finished placement:
+    // critical sinks of spread high-fanout nets get a local copy of their driver.
+    if (retVal && getenv("NPNR_REPLICATE")) {
+        ReplicateCfg rcfg(getCtx());
+        rcfg.netlist_changed = [this]() {
+            assignArchInfo();
+            uarch->notifyNetlistChanged();
+        };
+        uarch->configureReplicate(rcfg);
+        if (replicate_drivers(getCtx(), rcfg) > 0)
+            timing_analysis(getCtx(), false, true, true, false);
     }
     uarch->postPlace();
     getCtx()->settings[getCtx()->id("place")] = 1;

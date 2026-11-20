@@ -17,6 +17,8 @@ target_sources(nextpnr_place PUBLIC
     placer_heap.h
     placer_static.cc
     placer_static.h
+    replicate.cc
+    replicate.h
     static_util.h
     timing_opt.cc
     timing_opt.h

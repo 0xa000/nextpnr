@@ -56,6 +56,7 @@ struct Context;
 
 struct PlacerHeapCfg;
 struct PlacerStaticCfg;
+struct ReplicateCfg;
 
 namespace po = boost::program_options;
 
@@ -148,6 +149,12 @@ struct HimbaechelAPI
     // For custom placer configuration
     virtual void configurePlacerHeap(PlacerHeapCfg &cfg) {};
     virtual void configurePlacerStatic(PlacerStaticCfg &cfg);
+    // Post-placement driver replication (replicate.h): say which cells may be duplicated. Default: none, so the
+    // pass is a no-op on architectures that do not opt in.
+    virtual void configureReplicate(ReplicateCfg &cfg) {};
+    // Cells or nets were added, removed or reconnected after prePlace(); refresh any per-cell data derived from
+    // the netlist (called after Arch::assignArchInfo()).
+    virtual void notifyNetlistChanged() {};
 
     virtual std::string getDefaultRouter() const { return "router1"; };
 
