@@ -583,6 +583,11 @@ class StaticPlacer
                     // Compute an equivalent-area stacked rectange for cells in this cluster group.
                     // There are probably some ugly cases this handles badly.
                     StaticRect r = g.cell_area.at(ci->type);
+                    // Experiment: NPNR_STATIC_CLUSTER_AREA applies the per-cell area override to cluster members too
+                    static const bool cluster_area = getenv("NPNR_STATIC_CLUSTER_AREA") != nullptr;
+                    if (cluster_area && cfg.get_cell_area_override)
+                        if (auto rect_override = cfg.get_cell_area_override(ctx, ci))
+                            r = *rect_override;
                     if (r.w > r.h) {
                         // Long and thin, "stack" vertically
                         // Compute height we add to stack
@@ -637,15 +642,29 @@ class StaticPlacer
     void insert_dark()
     {
         log_info("⌁ inserting dark nodes...\n");
+        // Experiment: NPNR_STATIC_DARK=<group bitmask> selects the groups that get dark nodes
+        const int dark_groups = atoi(getenv("NPNR_STATIC_DARK"));
         for (int group = 0; group < int(groups.size()); group++) {
+            if (!(dark_groups & (1 << group)))
+                continue;
             const auto &cg = cfg.cell_groups.at(group);
             auto &g = groups.at(group);
             int dark_count = 0;
+            // A hard block is taller than one tile and sites leave rows between them, so per-tile capacity is a striped
+            // pattern that a block cannot fit; use the capacity of the whole column instead
+            if (group >= cfg.logic_groups) {
+                std::vector<bool> col_used(width, false);
+                for (auto tile : g.loc_area)
+                    if (tile.value > 0)
+                        col_used.at(tile.x) = true;
+                for (auto tile : g.loc_area)
+                    tile.value = col_used.at(tile.x) ? 1.0f : 0.0f;
+            }
             for (auto tile : g.loc_area) {
                 if (tile.value > 0.5f)
                     continue;
                 StaticRect dark_area(1.0f, 1.0f - tile.value);
-                int cell_idx = add_cell(dark_area, group, RealPair(tile.x, tile.y), nullptr /*spacer*/);
+                int cell_idx = add_cell(dark_area, group, RealPair(tile.x + 0.5f, tile.y + 0.5f), nullptr /*spacer*/);
                 mcells.at(cell_idx).is_dark = true;
                 ++dark_count;
             }
@@ -706,7 +725,18 @@ class StaticPlacer
         cs_table_fft.resize(m * 3 / 2, 0);
         work_area_fft.resize(std::round(std::sqrt(m)) + 2, 0);
         work_area_fft.at(0) = 0;
+        init_fft_tables();
     }
+
+    // ooura's FFT fills its shared tables on first use and marks them ready before they are complete. Groups run their
+    // FFTs in parallel, so fill the tables here, or a thread can transform with half-filled tables.
+    void init_fft_tables()
+    {
+        FFTArray scratch;
+        scratch.reset(m, m, 0);
+        ddct2d(m, m, -1, scratch.data(), nullptr, work_area_fft.data(), cs_table_fft.data());
+    }
+
 
     template <typename TFunc> void iter_slithers(RealPair pos, StaticRect rect, TFunc func)
     {
@@ -797,7 +827,9 @@ class StaticPlacer
             float total_area = 0;
             for (auto tile : g.loc_area) {
                 // g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - tile.value);
-                g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - 1);
+                static const int dark = getenv("NPNR_STATIC_DARK") ? atoi(getenv("NPNR_STATIC_DARK")) : 0;
+                g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) -
+                                                        ((dark & (1 << idx)) ? tile.value : 1));
                 total_area += g.conc_density.at(tile.x, tile.y);
             }
             g.overlap /= std::max(1.0f, total_area);
@@ -961,20 +993,47 @@ class StaticPlacer
             float crit = 0.0;
             if (cfg.timing_driven) {
                 if (port.second.type == PORT_IN) {
-                    crit = tmg.get_criticality(CellPortKey(cell->name, port.first));
+                    crit = port_crit(CellPortKey(cell->name, port.first));
                 } else if (port.second.type == PORT_OUT) {
                     if (ni && ni->users.entries() < 5) {
                         for (auto usr : ni->users)
-                            crit = std::max(crit, tmg.get_criticality(CellPortKey(usr)));
+                            crit = std::max(crit, port_crit(CellPortKey(usr)));
                     }
                 }
             }
-            float weight = 1.0 + 5 * std::pow(crit, 2);
+            float weight = 1.0 + tmg_weight * std::pow(crit, tmg_exp);
             gradient += weight * (d_min - d_max);
         }
 
         NPNR_ASSERT(std::isfinite(gradient));
         return gradient;
+    }
+
+    // Experiment: env NPNR_STATIC_TMG_WEIGHT / NPNR_STATIC_TMG_EXP override the timing weight 1 + 5 * crit^2.
+    float tmg_weight = getenv("NPNR_STATIC_TMG_WEIGHT") ? atof(getenv("NPNR_STATIC_TMG_WEIGHT")) : 5.0f;
+    float tmg_exp = getenv("NPNR_STATIC_TMG_EXP") ? atof(getenv("NPNR_STATIC_TMG_EXP")) : 2.0f;
+
+    // Experiment: env NPNR_STATIC_TMG_SLACK makes criticality global and period-aware: real setup slack (period
+    // included) relative to the worst real slack over all domains; ports with positive slack get 0.
+    bool tmg_slack = getenv("NPNR_STATIC_TMG_SLACK") != nullptr;
+    float worst_real_slack = -1;
+    // Experiment: env NPNR_STATIC_TMG_RATIO: criticality = (path delay / own clock period) / worst such ratio.
+    bool tmg_ratio = getenv("NPNR_STATIC_TMG_RATIO") != nullptr;
+    float worst_ratio = 1;
+    dict<CellPortKey, float> port_ratio;
+
+    float port_crit(CellPortKey key) const
+    {
+        if (tmg_ratio) {
+            auto it = port_ratio.find(key);
+            return it == port_ratio.end() ? 0.0f : it->second / worst_ratio;
+        }
+        if (!tmg_slack)
+            return tmg.get_criticality(key);
+        float rs = tmg.get_setup_slack(key);
+        if (rs >= 0)
+            return 0;
+        return std::min(1.0f, rs / worst_real_slack);
     }
 
     std::vector<float> dens_penalty;
@@ -1243,7 +1302,11 @@ class StaticPlacer
     void step()
     {
         // TODO: update penalties; wirelength factor; etc
-        steplen = get_steplen();
+        // Experiment: NPNR_STATIC_STEP_CAP=<factor> bounds the growth of the step length per iteration. There is no
+        // line search, so with a stiff density force a runaway step estimate makes the solver diverge.
+        static const float step_cap = getenv("NPNR_STATIC_STEP_CAP") ? atof(getenv("NPNR_STATIC_STEP_CAP")) : 0.0f;
+        float next_steplen = get_steplen();
+        steplen = (step_cap > 0 && iter > 50) ? std::min(next_steplen, steplen * step_cap) : next_steplen;
         std::string penalty_str = "";
         for (auto p : dens_penalty) {
             penalty_str += stringf("%s%.2f", penalty_str.empty() ? "" : ", ", p);
@@ -1295,12 +1358,52 @@ class StaticPlacer
             RealPair drv_loc = cell_loc(ni->driver.cell, false);
             for (auto usr : ni->users.enumerate()) {
                 RealPair usr_loc = cell_loc(usr.value.cell, false);
-                delay_t est_delay = cfg.timing_c + cfg.timing_mx * std::abs(drv_loc.x - usr_loc.x) +
-                                    cfg.timing_my * std::abs(drv_loc.y - usr_loc.y);
+                delay_t est_delay;
+                if (cfg.delay_fn) {
+                    Loc da = get_bel_loc(Loc(int(drv_loc.x + 0.5f), int(drv_loc.y + 0.5f), 0));
+                    Loc ua = get_bel_loc(Loc(int(usr_loc.x + 0.5f), int(usr_loc.y + 0.5f), 0));
+                    est_delay = cfg.delay_fn(std::abs(da.x - ua.x), std::abs(da.y - ua.y));
+                } else {
+                    est_delay = cfg.timing_c + cfg.timing_mx * std::abs(drv_loc.x - usr_loc.x) +
+                                cfg.timing_my * std::abs(drv_loc.y - usr_loc.y);
+                }
                 tmg.set_route_delay(CellPortKey(usr.value), DelayPair(est_delay));
             }
         }
         tmg.run(false);
+        if (tmg_ratio) {
+            worst_ratio = 1e-3;
+            for (auto &cell : ctx->cells)
+                for (auto &port : cell.second->ports)
+                    if (port.second.type == PORT_IN && port.second.net != nullptr) {
+                        CellPortKey key(cell.first, port.first);
+                        float r = tmg.get_period_ratio(key, getenv("NPNR_STATIC_TMG_RATIO_SAME") != nullptr);
+                        port_ratio[key] = r;
+                        worst_ratio = std::max(worst_ratio, r);
+                    }
+            log_info("    worst delay/period ratio %.3f\n", worst_ratio);
+        }
+        if (tmg_slack) {
+            worst_real_slack = -1;
+            for (auto &cell : ctx->cells)
+                for (auto &port : cell.second->ports)
+                    if (port.second.type == PORT_IN && port.second.net != nullptr)
+                        worst_real_slack = std::min(worst_real_slack,
+                                                    tmg.get_setup_slack(CellPortKey(cell.first, port.first)));
+            log_info("    worst real setup slack %.2f ns\n", ctx->getDelayNS(worst_real_slack));
+        }
+        if (getenv("NPNR_STATIC_TMG_DEBUG")) {
+            int hist[4] = {0, 0, 0, 0};
+            for (auto &cell : ctx->cells)
+                for (auto &port : cell.second->ports) {
+                    if (port.second.type != PORT_IN || port.second.net == nullptr)
+                        continue;
+                    float c = tmg.get_criticality(CellPortKey(cell.first, port.first));
+                    hist[c <= 0.0f ? 0 : c < 0.5f ? 1 : c < 1.0f ? 2 : 3]++;
+                }
+            log_info("    tmg crit histogram: =0 %d, <0.5 %d, <1 %d, =1 %d\n", hist[0], hist[1], hist[2], hist[3]);
+            tmg.log_domain_pairs();
+        }
     }
 
     void legalise_step(bool dsp_bram)
@@ -1327,11 +1430,66 @@ class StaticPlacer
                 enqueue_legalise(cell.second.get());
         }
         log_info("Strict legalising %d cells...\n", int(to_legalise.size()));
+        if (getenv("NPNR_STATIC_LEGAL_CRIT") != nullptr) {
+            auto q = to_legalise;
+            int boosted = 0;
+            while (!q.empty()) {
+                boosted += (q.top().first >= 3200 && q.top().first < 3300);
+                q.pop();
+            }
+            log_info("  %d critical entries legalised early\n", boosted);
+        }
         float pre_hpwl = system_hpwl();
         legalise_placement_strict(true);
         update_nets(true);
         float post_hpwl = system_hpwl();
         log_info("HPWL after legalise: %f (delta: %f)\n", post_hpwl, post_hpwl - pre_hpwl);
+        log_info("  legaliser: %d placements of %d items, %d bound over an occupied bel\n", stat_placements,
+                 int(legal_placed.size()), stat_ripups);
+        stat_placements = stat_ripups = 0;
+        if (getenv("NPNR_STATIC_LEGAL_CRIT") != nullptr)
+            log_info("  critical cell rip-ups by less critical cells: %d allowed, %d refused\n", stat_crit_ripped,
+                     stat_crit_protected);
+        // Experiment: NPNR_STATIC_LEGAL_DUMP=<csv> writes solver and legal position per cell, in bel grid coordinates
+        const char *legal_dump = getenv("NPNR_STATIC_LEGAL_DUMP");
+        if (legal_dump != nullptr && !dsp_bram) {
+            FILE *f = fopen(legal_dump, "w");
+            fprintf(f, "cell,type,group,macro_size,sx,sy,lx,ly,lz,nplaced,ninputs\n");
+            for (auto &kv : ctx->cells) {
+                CellInfo *ci = kv.second.get();
+                if (ci->udata == -1 || ci->bel == BelId())
+                    continue;
+                auto &mc = mcells.at(ci->udata);
+                auto &cc = ccells.at(ci->udata);
+                Loc l = ctx->getBelLocation(ci->bel);
+                int sx = place_x_to_bel_x.at(std::max(0, std::min(int(mc.solver_pos.x), width - 1)));
+                int sy = place_y_to_bel_y.at(std::max(0, std::min(int(mc.solver_pos.y), height - 1)));
+                int ninputs = 0;
+                for (auto &port : ci->ports)
+                    ninputs += (port.second.type == PORT_IN && port.second.net != nullptr);
+                fprintf(f, "%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", ci->name.c_str(ctx), ci->type.c_str(ctx), int(mc.group),
+                        cc.macro_idx == -1 ? 1 : int(macros.at(cc.macro_idx).cells.size()), sx, sy, l.x, l.y, l.z,
+                        legal_placed.count(ci->name) ? legal_placed.at(ci->name) : 0, ninputs);
+            }
+            fclose(f);
+            // one line per net: every connected cell name
+            FILE *fn = fopen((std::string(legal_dump) + ".nets").c_str(), "w");
+            for (auto &kv : ctx->nets) {
+                NetInfo *ni = kv.second.get();
+                if (ni->driver.cell == nullptr || ni->driver.cell->udata == -1)
+                    continue;
+                if (ctx->getBelGlobalBuf(ni->driver.cell->bel))
+                    continue;
+                fprintf(fn, "%s", ni->driver.cell->name.c_str(ctx));
+                for (auto &usr : ni->users)
+                    if (usr.cell->udata != -1)
+                        fprintf(fn, " %s", usr.cell->name.c_str(ctx));
+                fprintf(fn, "\n");
+            }
+            fclose(fn);
+            if (getenv("NPNR_STATIC_LEGAL_EXIT") != nullptr)
+                exit(0);
+        }
         if (ctx->verbose) {
             std::vector<float> disp_by_group(cfg.cell_groups.size());
             for (int i = 0; i < int(ccells.size()); i++) {
@@ -1346,16 +1504,87 @@ class StaticPlacer
         }
     }
 
+    float cell_crit(const CellInfo *ci) const
+    {
+        float crit = 0;
+        for (auto &port : ci->ports)
+            crit = std::max(crit, port_crit(CellPortKey(ci->name, port.first)));
+        return crit;
+    }
+
+    // Experiment: NPNR_STATIC_LEGAL_PRIO orders by macro cell count; NPNR_STATIC_LEGAL_CRIT=<threshold> also legalises
+    // critical cells before everything except long chains, so they stay near their solver location.
+    int legalise_prio(int cells, float crit) const
+    {
+        static const char *crit_env = getenv("NPNR_STATIC_LEGAL_CRIT");
+        static const float crit_thresh = crit_env ? atof(crit_env) : 2.0f;
+        if (crit_env == nullptr)
+            return cells;
+        if (cells <= 32 && crit >= crit_thresh)
+            return 3200 + int(crit * 99);
+        return cells * 100;
+    }
+
+    // Criticality of what is being legalised: for a macro, its most critical member
+    float legalise_crit(CellInfo *ci) const
+    {
+        if (ci->udata == -1 || ci->udata >= int(ccells.size()))
+            return cell_crit(ci);
+        auto &ccell = ccells.at(ci->udata);
+        if (ccell.macro_idx == -1)
+            return cell_crit(ci);
+        float crit = 0;
+        for (auto &chunk : macros.at(ccell.macro_idx).cells)
+            for (auto mc : chunk.second)
+                crit = std::max(crit, cell_crit(mc));
+        return crit;
+    }
+
+    // Experiment: NPNR_STATIC_LEGAL_PROTECT stops less critical cells ripping up a critical cell that has been placed
+    int stat_crit_ripped = 0, stat_crit_protected = 0;
+    int stat_placements = 0, stat_ripups = 0;
+    dict<IdString, int> legal_placed;
+    bool rip_allowed(CellInfo *bound, float item_crit)
+    {
+        static const char *crit_env = getenv("NPNR_STATIC_LEGAL_CRIT");
+        static const bool protect = getenv("NPNR_STATIC_LEGAL_PROTECT") != nullptr;
+        if (crit_env == nullptr)
+            return true;
+        static const float crit_thresh = atof(crit_env);
+        float bound_crit = cell_crit(bound);
+        if (bound_crit < crit_thresh || item_crit >= bound_crit)
+            return true;
+        if (protect) {
+            stat_crit_protected++;
+            return false;
+        }
+        stat_crit_ripped++;
+        return true;
+    }
+
     void enqueue_legalise(int cell_idx)
     {
         NPNR_ASSERT(cell_idx < int(ccells.size())); // we should never be legalising spacers or dark nodes
         auto &ccell = ccells.at(cell_idx);
+        static const bool prio_by_cells = getenv("NPNR_STATIC_LEGAL_PRIO") != nullptr;
         if (ccell.macro_idx != -1) {
             // is a macro
             auto &macro = macros.at(ccell.macro_idx);
-            to_legalise.emplace(int(macro.cells.size()), macro.root->name);
+            // macro.cells has one entry per chunk, so a multi-cell macro in one tile would otherwise tie with singletons
+            int cells = int(macro.cells.size());
+            float crit = 0;
+            if (prio_by_cells) {
+                cells = 0;
+                for (auto &chunk : macro.cells) {
+                    cells += int(chunk.second.size());
+                    for (auto ci : chunk.second)
+                        crit = std::max(crit, cell_crit(ci));
+                }
+            }
+            to_legalise.emplace(legalise_prio(cells, crit), macro.root->name);
         } else {
-            to_legalise.emplace(1, ccell.base_cell->name);
+            to_legalise.emplace(legalise_prio(1, prio_by_cells ? cell_crit(ccell.base_cell) : 0.0f),
+                                ccell.base_cell->name);
         }
     }
 
@@ -1374,7 +1603,8 @@ class StaticPlacer
     {
         // At the moment we don't follow the full HeAP algorithm using cuts for legalisation, instead using
         // the simple greedy largest-macro-first approach.
-        int ripup_radius = 2;
+        static const char *ripup_env = getenv("NPNR_STATIC_LEGAL_RIPUP");
+        int ripup_radius = ripup_env ? atoi(ripup_env) : 2;
         int total_iters = 0;
         int total_iters_noreset = 0;
         while (!to_legalise.empty()) {
@@ -1386,6 +1616,8 @@ class StaticPlacer
             if (ci->bel != BelId())
                 continue;
             // log_info("   Legalising %s (%s) %d\n", top.second.c_str(ctx), ci->type.c_str(ctx), top.first);
+            stat_placements++;
+            legal_placed[ci->name]++;
             FastBels::FastBelsData *fb;
             fast_bels.getBelsForCellType(ci->type, &fb);
             int radius = 0;
@@ -1394,6 +1626,7 @@ class StaticPlacer
             bool placed = false;
             BelId bestBel;
             int best_inp_len = std::numeric_limits<int>::max();
+            const float item_crit = getenv("NPNR_STATIC_LEGAL_CRIT") ? legalise_crit(ci) : 0.0f;
 
             total_iters++;
             total_iters_noreset++;
@@ -1417,8 +1650,10 @@ class StaticPlacer
                     cx = bel_width / 2;
                     cy = bel_height / 2;
                 } else {
-                    cx = int(mcells.at(ci->udata).pos.x);
-                    cy = int(mcells.at(ci->udata).pos.y);
+                    static const bool anchor = getenv("NPNR_STATIC_LEGAL_ANCHOR") != nullptr;
+                    auto &home = anchor ? mcells.at(ci->udata).solver_pos : mcells.at(ci->udata).pos;
+                    cx = int(home.x);
+                    cy = int(home.y);
                     cx = place_x_to_bel_x.at(std::max(0, std::min(cx, width - 1)));
                     cy = place_y_to_bel_y.at(std::max(0, std::min(cy, height - 1)));
                 }
@@ -1490,6 +1725,7 @@ class StaticPlacer
                 if (iter_at_radius >= need_to_explore && bestBel != BelId()) {
                     CellInfo *bound = ctx->getBoundBelCell(bestBel);
                     if (bound != nullptr) {
+                        stat_ripups++;
                         ctx->unbindBel(bound->bel);
                         enqueue_legalise(bound);
                     }
@@ -1506,7 +1742,12 @@ class StaticPlacer
 
                 if (ci->cluster == ClusterId()) {
                     // The case where we have no relative constraints
-                    for (auto sz : fb->at(nx).at(ny)) {
+                    static const bool free_first = getenv("NPNR_STATIC_LEGAL_FREEFIRST") != nullptr;
+                    std::vector<BelId> tile_bels(fb->at(nx).at(ny).begin(), fb->at(nx).at(ny).end());
+                    if (free_first)
+                        std::stable_partition(tile_bels.begin(), tile_bels.end(),
+                                              [&](BelId b) { return ctx->checkBelAvail(b); });
+                    for (auto sz : tile_bels) {
                         // Look through all bels in this tile; checking region constraint if applicable
                         if (!ci->testRegion(sz))
                             continue;
@@ -1517,6 +1758,8 @@ class StaticPlacer
                             if (bound != nullptr) {
                                 // Only rip up cells without constraints
                                 if (bound->cluster != ClusterId())
+                                    continue;
+                                if (!rip_allowed(bound, item_crit))
                                     continue;
                                 ctx->unbindBel(bound->bel);
                             }
@@ -1553,8 +1796,10 @@ class StaticPlacer
                                 break;
                             } else {
                                 // It's legal, and we've tried enough. Finish.
-                                if (bound != nullptr)
+                                if (bound != nullptr) {
+                                    stat_ripups++;
                                     enqueue_legalise(bound);
+                                }
                                 Loc loc = get_place_loc(ctx->getBelLocation(sz));
                                 if (ci->udata != -1) {
                                     auto &mc = mcells.at(ci->udata);
@@ -1584,7 +1829,8 @@ class StaticPlacer
                             CellInfo *bound = ctx->getBoundBelCell(target.second);
                             // Chains cannot overlap; so if we have to ripup a cell make sure it isn't part of a chain
                             if (bound != nullptr)
-                                if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK)
+                                if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK ||
+                                    !rip_allowed(bound, item_crit))
                                     goto fail;
                         }
                         // Actually perform the move; keeping track of the moves we make so we can revert them if needed
@@ -1622,8 +1868,10 @@ class StaticPlacer
                         }
                         for (auto &swap : swaps_made) {
                             // Where we have ripped up cells; add them to the queue
-                            if (swap.second != nullptr)
+                            if (swap.second != nullptr) {
+                                stat_ripups++;
                                 enqueue_legalise(swap.second);
+                            }
                         }
 
                         placed = true;
@@ -1651,7 +1899,8 @@ class StaticPlacer
         prepare_cells();
         init_cells();
         init_nets();
-        // insert_dark();
+        if (getenv("NPNR_STATIC_DARK") != nullptr)
+            insert_dark();
         insert_spacer();
 
         prepare_density_bins();
@@ -1661,6 +1910,10 @@ class StaticPlacer
             initialise();
             bool legalised_ip = false;
             float best_overlap = 1.0;
+            static const bool rollback = getenv("NPNR_STATIC_ROLLBACK") != nullptr;
+            float min_hpwl = 0, rollback_overlap = 1.0f;
+            int rollback_iter = 0;
+            std::vector<RealPair> best_pos;
             int best_overlap_iter = 0;
             while (true) {
                 step();
@@ -1677,7 +1930,10 @@ class StaticPlacer
                     float ip_overlap = 0;
                     for (int i = cfg.logic_groups; i < int(groups.size()); i++)
                         ip_overlap = std::max(ip_overlap, groups.at(i).overlap);
-                    if (ip_overlap < 0.15) {
+                    // Experiment: NPNR_STATIC_IP_OVERLAP sets the overlap at which BRAM and DSP are legalised
+                    static const float ip_stop =
+                            getenv("NPNR_STATIC_IP_OVERLAP") ? atof(getenv("NPNR_STATIC_IP_OVERLAP")) : 0.15f;
+                    if (ip_overlap < ip_stop) {
                         legalise_step(true);
                         legalised_ip = true;
                         for (int i = cfg.logic_groups; i < int(groups.size()); i++)
@@ -1691,7 +1947,33 @@ class StaticPlacer
                         best_overlap = logic_overlap;
                         best_overlap_iter = iter;
                     }
-                    if (logic_overlap < 0.1 || (logic_overlap < 0.2 && iter > (best_overlap_iter + 50))) {
+                    // Only states with the wirelength still near its minimum are worth going back to
+                    const float curr_hpwl = (rollback && logic_overlap < 0.2f) ? system_hpwl() : 0;
+                    if (curr_hpwl > 0) {
+                        min_hpwl = (min_hpwl == 0) ? curr_hpwl : std::min(min_hpwl, curr_hpwl);
+                        if (logic_overlap <= rollback_overlap && curr_hpwl < 1.02f * min_hpwl) {
+                            rollback_overlap = logic_overlap;
+                            rollback_iter = iter;
+                            best_pos.resize(ccells.size());
+                            for (int i = 0; i < int(ccells.size()); i++)
+                                best_pos.at(i) = mcells.at(i).pos;
+                        }
+                    }
+                    // Experiment: NPNR_STATIC_ROLLBACK: there is no line search and the density penalty only grows, so
+                    // the solver can diverge close to the target overlap. Give up and legalise the best state instead.
+                    if (!best_pos.empty() && curr_hpwl > 1.05f * min_hpwl) {
+                        log_info("solver diverging at iter %d, rolling back to iter %d with overlap %.1f%%\n", iter,
+                                 rollback_iter, rollback_overlap * 100);
+                        for (int i = 0; i < int(ccells.size()); i++)
+                            if (!mcells.at(i).is_fixed)
+                                mcells.at(i).pos = mcells.at(i).ref_pos = best_pos.at(i);
+                        legalise_step(false);
+                        break;
+                    }
+                    // Experiment: NPNR_STATIC_OVERLAP sets the overlap at which the solver hands over to the legaliser
+                    static const float overlap_stop =
+                            getenv("NPNR_STATIC_OVERLAP") ? atof(getenv("NPNR_STATIC_OVERLAP")) : 0.1f;
+                    if (logic_overlap < overlap_stop || (logic_overlap < 0.2 && iter > (best_overlap_iter + 50))) {
                         legalise_step(false);
                         break;
                     }

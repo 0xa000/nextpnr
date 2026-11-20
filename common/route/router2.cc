@@ -804,6 +804,7 @@ struct Router2
                         ctx->nameOf(usr.cell));
         int src_wire_idx = const_mode ? -1 : wire_to_idx.at(src_wire);
         int dst_wire_idx = wire_to_idx.at(dst_wire);
+        static const bool seed_tree_delay = getenv("NPNR_R2_SEED_DELAY") != nullptr;
         // Calculate a timing weight based on criticality
         float crit = get_arc_crit(net, i);
         float crit_weight = std::max<float>(0.05f, (1.0f - std::pow(crit, 2)));
@@ -816,7 +817,8 @@ struct Router2
         //     0. starting within a small range of existing routing
         //     1. expanding from all routing
         int mode = 0;
-        if (net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95))
+        static const float mode1_crit = getenv("NPNR_R2_MODE1_CRIT") ? atof(getenv("NPNR_R2_MODE1_CRIT")) : 0.95f;
+        if (net->users.entries() < 4 || nd.wires.empty() || (crit > mode1_crit))
             mode = 1;
 
         // This records the point where forwards and backwards routing met
@@ -844,6 +846,21 @@ struct Router2
                 WireScore base_score;
                 base_score.delay = 0;
                 base_score.cost = 0;
+                if (seed_tree_delay && wire != src_wire) {
+                    // Experiment: branching off existing routing is not free for a critical arc - charge the
+                    // delay from the source to the branch point, scaled by criticality.
+                    float tree_delay = 0;
+                    WireId cursor = wire;
+                    for (int steps = 0; cursor != src_wire && steps < 10000; steps++) {
+                        auto fnd = nd.wires.find(cursor);
+                        if (fnd == nd.wires.end() || fnd->second.first == PipId())
+                            break;
+                        tree_delay += cfg.get_base_cost(ctx, cursor, fnd->second.first, crit_weight);
+                        cursor = ctx->getPipSrcWire(fnd->second.first);
+                    }
+                    base_score.delay = tree_delay;
+                    base_score.cost = tree_delay * (1.0f - crit_weight);
+                }
                 int wire_idx = wire_to_idx.at(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, dst_wire, false, crit_weight);
                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
@@ -1846,6 +1863,9 @@ Router2Cfg::Router2Cfg(Context *ctx)
         curr_cong_mult = ctx->setting<float>("router2/currCongWeightMult", 2.0f);
         estimate_weight = ctx->setting<float>("router2/estimateWeight", 1.25f);
     }
+    // Experiment: env NPNR_R2_EST_WEIGHT overrides the A* estimate weight.
+    if (const char *e = getenv("NPNR_R2_EST_WEIGHT"))
+        estimate_weight = atof(e);
     perf_profile = ctx->setting<bool>("router2/perfProfile", false);
     if (ctx->settings.count(ctx->id("router2/heatmap")))
         heatmap = ctx->settings.at(ctx->id("router2/heatmap")).as_string();

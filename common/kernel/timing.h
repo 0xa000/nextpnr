@@ -98,6 +98,13 @@ struct TimingAnalyser
 
     TimingResult &get_timing_result() { return result; }
 
+    // Debug: log period and worst setup slack of every synchronous domain pair.
+    void log_domain_pairs() const;
+    void log_endpoint_classes(domain_id_t domain_pair);
+    // Experiment: worst (path delay / clock period) over the port's synchronous domain pairs; cross-clock pairs
+    // use the faster of the two clocks' periods.
+    float get_period_ratio(CellPortKey port, bool same_domain_only = false) const;
+
     // Enable analysis of clock skew between FFs.
     bool with_clock_skew = false;
 

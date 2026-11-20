@@ -29,6 +29,7 @@
 #include "placer_heap.h"
 #include "placer_static.h"
 
+#include "timing.h"
 #include "xilinx.h"
 
 #include "himbaechel_helpers.h"
@@ -95,6 +96,9 @@ void XilinxImpl::init(Context *ctx)
 {
     h.init(ctx);
     HimbaechelAPI::init(ctx);
+
+    use_delay_table = getenv("NPNR_DELAY_TABLE") != nullptr;
+    use_route_table = getenv("NPNR_ROUTE_TABLE") != nullptr;
 
     tile_status.resize(ctx->chip_info->tile_insts.size());
     for (int i = 0; i < ctx->chip_info->tile_insts.ssize(); i++) {
@@ -404,6 +408,9 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     cfg.timing_c = 500;
     cfg.timing_mx = 25;
     cfg.timing_my = 50;
+    // env NPNR_DELAY_TABLE_NOGP: keep the linear estimate for global placement, table only for refinement
+    if (use_delay_table && !getenv("NPNR_DELAY_TABLE_NOGP"))
+        cfg.delay_fn = [this](int dx, int dy) { return table_delay(dx, dy); };
 
     {
         cfg.cell_groups.emplace_back();
@@ -504,6 +511,8 @@ void XilinxImpl::preRoute()
 
 void XilinxImpl::postRoute()
 {
+    if (getenv("NPNR_PROBE_CRIT"))
+        probe_critical_routes();
     fixup_routing();
     ctx->assignArchInfo();
     const ArchArgs &args = ctx->args;
@@ -810,6 +819,10 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
 
     // TODO: improve sophistication here based on old nextpnr-xilinx code
     int dist_x = std::abs(dx - sx), dist_y = std::abs(dy - sy);
+    // Experiment (env NPNR_ROUTE_TABLE): remaining delay from the placement delay table, minus the LUT-to-LUT
+    // offset at distance 0 so it stays a lower bound for wires already out of the source site.
+    if (use_route_table)
+        return std::max<delay_t>(0, table_delay(dist_x, dist_y) - table_delay(0, 0));
     return 500 + 12 * (2 * std::max(dist_y - 6, 0) + 4 * std::min(dist_y, 6) + std::max(dist_x - 12, 0) +
                        2 * std::min(dist_x, 12));
 }
@@ -819,8 +832,150 @@ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel,
     int sx, sy, dx, dy;
     tile_xy(ctx->chip_info, src_bel.tile, sx, sy);
     tile_xy(ctx->chip_info, dst_bel.tile, dx, dy);
+    if (use_delay_table)
+        return table_delay(std::abs(dx - sx), std::abs(dy - sy));
     // TODO: improve sophistication here based on old nextpnr-xilinx code
     return 500 + 25 * (2 * std::abs(dy - sy) + std::abs(dx - sx));
+}
+
+delay_t XilinxImpl::table_delay(int dx, int dy) const
+{
+    if (delay_table.empty())
+        build_delay_table();
+    dx = std::min(dx, delay_table_w - 1);
+    dy = std::min(dy, delay_table_h - 1);
+    return delay_table.at(dy * delay_table_w + dx);
+}
+
+void XilinxImpl::build_delay_table() const
+{
+    int w = ctx->getGridDimX(), h = ctx->getGridDimY();
+    // Experiment: env NPNR_DELAY_TABLE_FILE loads the table ("dx,dy,ps" lines) instead of computing it.
+    if (const char *file = getenv("NPNR_DELAY_TABLE_FILE")) {
+        delay_table_w = w;
+        delay_table_h = h;
+        delay_table.assign(w * h, 0);
+        FILE *f = fopen(file, "r");
+        if (f == nullptr)
+            log_error("cannot open delay table file %s\n", file);
+        int dx, dy, d;
+        while (fscanf(f, "%d,%d,%d", &dx, &dy, &d) == 3)
+            if (dx >= 0 && dx < w && dy >= 0 && dy < h)
+                delay_table.at(dy * w + dx) = d;
+        fclose(f);
+        log_info("Loaded placement delay table from %s: (0,0) %d ps, (8,0) %d, (0,8) %d, (16,16) %d, (32,32) %d\n",
+                 file, int(table_delay(0, 0)), int(table_delay(8, 0)), int(table_delay(0, 8)),
+                 int(table_delay(16, 16)), int(table_delay(32, 32)));
+        return;
+    }
+    // LUT input pin wires, by the location of their bel
+    dict<WireId, Loc> sinks;
+    std::vector<BelId> lut6s;
+    const IdString inputs[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    for (BelId bel : ctx->getBels()) {
+        if (ctx->getBelType(bel) != id_SLICE_LUTX)
+            continue;
+        Loc loc = ctx->getBelLocation(bel);
+        if ((loc.z & 0xF) != BEL_6LUT)
+            continue;
+        lut6s.push_back(bel);
+        for (IdString pin : inputs) {
+            WireId wire = ctx->getBelPinWire(bel, pin);
+            if (wire != WireId())
+                sinks[wire] = loc;
+        }
+    }
+    // Sources: the LUT6 nearest to each point of a 3x3 grid over the device, so every offset is seen from
+    // several positions (column types differ across the die).
+    std::vector<BelId> sources;
+    for (float fy : {0.15f, 0.5f, 0.85f})
+        for (float fx : {0.15f, 0.5f, 0.85f}) {
+            BelId best;
+            int best_dist = std::numeric_limits<int>::max();
+            for (BelId bel : lut6s) {
+                Loc loc = ctx->getBelLocation(bel);
+                int dist = std::abs(loc.x - int(fx * w)) + std::abs(loc.y - int(fy * h));
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = bel;
+                }
+            }
+            sources.push_back(best);
+        }
+    std::vector<std::vector<delay_t>> samples(w * h);
+    const delay_t max_delay = 15000;
+    for (BelId src : sources) {
+        Loc sl = ctx->getBelLocation(src);
+        dict<WireId, delay_t> dist;
+        dict<std::pair<int, int>, delay_t> tile_best;
+        using QEntry = std::pair<delay_t, WireId>;
+        auto cmp = [](const QEntry &a, const QEntry &b) { return a.first > b.first; };
+        std::priority_queue<QEntry, std::vector<QEntry>, decltype(cmp)> queue(cmp);
+        WireId start = ctx->getBelPinWire(src, id_O6);
+        dist[start] = 0;
+        queue.emplace(0, start);
+        while (!queue.empty()) {
+            auto [d, wire] = queue.top();
+            queue.pop();
+            if (d > dist.at(wire))
+                continue;
+            auto fnd_sink = sinks.find(wire);
+            if (fnd_sink != sinks.end()) {
+                auto key = std::make_pair(fnd_sink->second.x, fnd_sink->second.y);
+                auto fnd_best = tile_best.find(key);
+                if (fnd_best == tile_best.end() || d < fnd_best->second)
+                    tile_best[key] = d;
+            }
+            for (PipId pip : ctx->getPipsDownhill(wire)) {
+                unsigned pip_type = chip_pip_info(ctx->chip_info, pip).flags;
+                if (pip_type == PIP_LUT_ROUTETHRU || pip_type == PIP_CONST_DRIVER || is_pip_unavail(pip))
+                    continue;
+                WireId dst = ctx->getPipDstWire(pip);
+                delay_t nd = d + ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(dst).maxDelay();
+                if (nd > max_delay)
+                    continue;
+                auto fnd = dist.find(dst);
+                if (fnd != dist.end() && fnd->second <= nd)
+                    continue;
+                dist[dst] = nd;
+                queue.emplace(nd, dst);
+            }
+        }
+        for (auto &tb : tile_best)
+            samples.at(std::abs(tb.first.second - sl.y) * w + std::abs(tb.first.first - sl.x)).push_back(tb.second);
+    }
+    delay_table_w = w;
+    delay_table_h = h;
+    delay_table.assign(w * h, -1);
+    for (int i = 0; i < w * h; i++) {
+        auto &v = samples.at(i);
+        if (v.empty())
+            continue;
+        std::sort(v.begin(), v.end());
+        delay_table.at(i) = v.at(v.size() / 2);
+    }
+    // Offsets no source reached (outside the device, or between LUT columns): copy the nearest smaller offset,
+    // which keeps the table non-decreasing in practice.
+    for (int dy = 0; dy < h; dy++)
+        for (int dx = 0; dx < w; dx++) {
+            delay_t &v = delay_table.at(dy * w + dx);
+            if (v >= 0)
+                continue;
+            delay_t left = dx > 0 ? delay_table.at(dy * w + dx - 1) : -1;
+            delay_t down = dy > 0 ? delay_table.at((dy - 1) * w + dx) : -1;
+            v = std::max<delay_t>({left, down, 0});
+        }
+    if (const char *dump = getenv("NPNR_DELAY_TABLE_DUMP")) {
+        FILE *f = fopen(dump, "w");
+        for (int dy = 0; dy < h; dy++)
+            for (int dx = 0; dx < w; dx++)
+                fprintf(f, "%d,%d,%d\n", dx, dy, int(delay_table.at(dy * w + dx)));
+        fclose(f);
+    }
+    log_info("Built placement delay table (%dx%d) from %d sources: (0,0) %d ps, (8,0) %d, (0,8) %d, (16,16) %d, "
+             "(32,32) %d\n",
+             w, h, int(sources.size()), int(table_delay(0, 0)), int(table_delay(8, 0)), int(table_delay(0, 8)),
+             int(table_delay(16, 16)), int(table_delay(32, 32)));
 }
 
 BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const
@@ -860,5 +1015,122 @@ struct XilinxArch : HimbaechelArch
     std::unique_ptr<HimbaechelAPI> create(const std::string &device) override { return std::make_unique<XilinxImpl>(); }
 } xilinxArch;
 } // namespace
+
+NEXTPNR_NAMESPACE_END
+
+NEXTPNR_NAMESPACE_BEGIN
+
+delay_t XilinxImpl::min_route_delay(const NetInfo *net, WireId src, const pool<WireId> &dsts, bool avoid_other_nets,
+                                    delay_t limit, std::vector<WireId> *path) const
+{
+    dict<WireId, std::pair<delay_t, PipId>> dist;
+    using QEntry = std::pair<delay_t, WireId>;
+    auto cmp = [](const QEntry &a, const QEntry &b) { return a.first > b.first; };
+    std::priority_queue<QEntry, std::vector<QEntry>, decltype(cmp)> queue(cmp);
+    dist[src] = std::make_pair(ctx->getWireDelay(src).maxDelay(), PipId());
+    queue.emplace(dist[src].first, src);
+    while (!queue.empty()) {
+        auto [d, wire] = queue.top();
+        queue.pop();
+        if (d > dist.at(wire).first)
+            continue;
+        if (dsts.count(wire)) {
+            if (path) {
+                path->clear();
+                for (WireId w = wire; w != WireId();) {
+                    path->push_back(w);
+                    PipId p = dist.at(w).second;
+                    w = (p == PipId()) ? WireId() : ctx->getPipSrcWire(p);
+                }
+                std::reverse(path->begin(), path->end());
+            }
+            return d;
+        }
+        for (PipId pip : ctx->getPipsDownhill(wire)) {
+            unsigned pip_type = chip_pip_info(ctx->chip_info, pip).flags;
+            if (pip_type == PIP_LUT_ROUTETHRU || pip_type == PIP_CONST_DRIVER || is_pip_unavail(pip))
+                continue;
+            WireId dst = ctx->getPipDstWire(pip);
+            if (avoid_other_nets) {
+                const NetInfo *bound = ctx->getBoundWireNet(dst);
+                if (bound != nullptr && bound != net)
+                    continue;
+            }
+            delay_t nd = d + ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(dst).maxDelay();
+            if (nd > limit)
+                continue;
+            auto fnd = dist.find(dst);
+            if (fnd != dist.end() && fnd->second.first <= nd)
+                continue;
+            dist[dst] = std::make_pair(nd, pip);
+            queue.emplace(nd, dst);
+        }
+    }
+    return -1;
+}
+
+void XilinxImpl::probe_critical_routes()
+{
+    timing_analysis(ctx, false, true, false, false, true); // print_fmax: critical paths are only computed with it
+    auto wire_types = [&](const std::vector<WireId> &wires) {
+        std::string s;
+        for (WireId w : wires) {
+            IdString t = ctx->getWireType(w);
+            if (t == IdString() || t == id_INTENT_DEFAULT)
+                continue;
+            s += (s.empty() ? "" : " ") + std::string(t.c_str(ctx));
+        }
+        return s;
+    };
+    for (auto &cp : ctx->timing_result.clock_paths) {
+        log_info("Critical route probe for clock '%s':\n", cp.first.c_str(ctx));
+        delay_t tot_routed = 0, tot_free = 0, tot_avail = 0;
+        for (auto &seg : cp.second.segments) {
+            if (seg.type != CriticalPath::Segment::Type::ROUTING)
+                continue;
+            NetInfo *net = ctx->nets.at(seg.net).get();
+            const PortRef *usr = nullptr;
+            for (auto &u : net->users)
+                if (u.cell->name == seg.to.first && u.port == seg.to.second)
+                    usr = &u;
+            if (usr == nullptr || net->wires.empty())
+                continue;
+            WireId src = ctx->getNetinfoSourceWire(net);
+            pool<WireId> dsts;
+            for (WireId w : ctx->getNetinfoSinkWires(net, *usr))
+                dsts.insert(w);
+            // Routed path: trace back from a sink wire
+            std::vector<WireId> routed_path;
+            for (WireId cursor : dsts) {
+                routed_path.clear();
+                while (cursor != WireId()) {
+                    routed_path.push_back(cursor);
+                    auto it = net->wires.find(cursor);
+                    if (it == net->wires.end() || it->second.pip == PipId())
+                        break;
+                    cursor = ctx->getPipSrcWire(it->second.pip);
+                }
+                if (!routed_path.empty() && routed_path.back() == src)
+                    break;
+            }
+            std::reverse(routed_path.begin(), routed_path.end());
+            delay_t routed = ctx->getNetinfoRouteDelay(net, *usr);
+            std::vector<WireId> free_path, avail_path;
+            delay_t free_d = min_route_delay(net, src, dsts, false, routed + 3000, &free_path);
+            delay_t avail_d = min_route_delay(net, src, dsts, true, routed + 3000, &avail_path);
+            Loc sl = ctx->getBelLocation(net->driver.cell->bel), dl = ctx->getBelLocation(usr->cell->bel);
+            log_info("  %4d ps routed, %4d free-min, %4d avail-min  (%d,%d)->(%d,%d) fo %d  %s\n", int(routed),
+                     int(free_d), int(avail_d), sl.x, sl.y, dl.x, dl.y, int(net->users.entries()),
+                     net->name.c_str(ctx));
+            log_info("        routed: %s\n", wire_types(routed_path).c_str());
+            log_info("        free:   %s\n", wire_types(free_path).c_str());
+            tot_routed += routed;
+            tot_free += std::max<delay_t>(free_d, 0);
+            tot_avail += std::max<delay_t>(avail_d, 0);
+        }
+        log_info("  total routing: %.2f ns routed, %.2f ns free-min, %.2f ns avail-min\n", ctx->getDelayNS(tot_routed),
+                 ctx->getDelayNS(tot_free), ctx->getDelayNS(tot_avail));
+    }
+}
 
 NEXTPNR_NAMESPACE_END

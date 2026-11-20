@@ -433,7 +433,13 @@ void XilinxImpl::fixup_placement()
                     if (!lut6->ports.count(id_A6)) {
                         lut6->addInput(id_A6);
                     }
-                    lut6->connectPort(id_A6, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+                    NetInfo *a6 = lut6->getPort(id_A6);
+                    if (a6 == nullptr)
+                        lut6->connectPort(id_A6, vcc);
+                    else if (a6 != vcc)
+                        log_error("LUT6 %s shares a LUT with memory/SRL %s but its A6 is driven by %s\n",
+                                  ctx->nameOf(lut6), ctx->nameOf(lut5), ctx->nameOf(a6));
                 }
                 continue;
             }
@@ -493,7 +499,14 @@ void XilinxImpl::fixup_placement()
                 if (!lut6->ports.count(id_A6)) {
                     lut6->addInput(id_A6);
                 }
-                lut6->connectPort(id_A6, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                // with six unique inputs (one of them VCC) the loop above may already have used A6
+                NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+                NetInfo *a6 = lut6->getPort(id_A6);
+                if (a6 == nullptr)
+                    lut6->connectPort(id_A6, vcc);
+                else if (a6 != vcc)
+                    log_error("LUTs %s and %s share a site but need %d inputs including A6 (%s)\n",
+                              ctx->nameOf(lut5), ctx->nameOf(lut6), int(uniqueInputs.size()), ctx->nameOf(a6));
             }
         }
     }

@@ -150,6 +150,12 @@ struct XilinxImpl : HimbaechelAPI
 
     void fixup_placement();
     void fixup_routing();
+    // Experiment (env NPNR_PROBE_CRIT): for each routing hop on each clock's critical path, compare the routed
+    // delay with the fastest route from the same source wire to the same sink wire, ignoring other nets ("free")
+    // and avoiding wires bound to other nets ("avail").
+    void probe_critical_routes();
+    delay_t min_route_delay(const NetInfo *net, WireId src, const pool<WireId> &dsts, bool avoid_other_nets,
+                            delay_t limit, std::vector<WireId> *path) const;
     void route_clocks();
 
     virtual std::string getDefaultRouter() const override { return "router2"; };
@@ -188,6 +194,14 @@ struct XilinxImpl : HimbaechelAPI
     dict<WireId, Loc> source_locs, sink_locs;
     bool is_general_routing(WireId wire) const;
     void find_source_sink_locs();
+
+    // Experiment (env NPNR_DELAY_TABLE): placement delay estimate from a table of the fastest routed delay from a
+    // LUT output to a LUT input per (|dx|, |dy|) tile offset, found by Dijkstra over the empty routing graph.
+    bool use_delay_table = false, use_route_table = false;
+    mutable std::vector<delay_t> delay_table;
+    mutable int delay_table_w = 0, delay_table_h = 0;
+    void build_delay_table() const;
+    delay_t table_delay(int dx, int dy) const;
 
     delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;

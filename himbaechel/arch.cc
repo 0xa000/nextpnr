@@ -27,8 +27,10 @@
 #include "placer1.h"
 #include "placer_heap.h"
 #include "placer_static.h"
+#include "timing_opt.h"
 
 #include "router1.h"
+#include "timing.h"
 #include "router2.h"
 #include "util.h"
 
@@ -277,6 +279,17 @@ bool Arch::place()
         PlacerStaticCfg cfg(getCtx());
         uarch->configurePlacerStatic(cfg);
         retVal = placer_static(getCtx(), cfg);
+        // Experiment: env NPNR_TIMING_OPT runs the generic critical-path detailed placement (timing_opt.cc,
+        // otherwise only used by iCE40) on logic cells after the static placer.
+        if (retVal && getenv("NPNR_TIMING_OPT")) {
+            TimingOptCfg tocfg(getCtx());
+            tocfg.cellTypes.insert(id("SLICE_LUTX"));
+            tocfg.cellTypes.insert(id("SLICE_FFX"));
+            tocfg.cellTypes.insert(id("SELMUX2_1"));
+            tocfg.cellTypes.insert(id("CARRY4"));
+            retVal = timing_opt(getCtx(), tocfg);
+            timing_analysis(getCtx(), false, true, false, false);
+        }
     } else if (placer == "sa") {
         retVal = placer1(getCtx(), Placer1Cfg(getCtx()));
     } else {
@@ -304,6 +317,53 @@ bool Arch::route()
         result = true;
     } else {
         log_error("Himbächel architecture does not support router '%s'\n", router.c_str());
+    }
+    // Experiment: env NPNR_DUMP_ARCS=<file> writes every routed arc (locations, bel types, routed delay) as CSV.
+    // Dumped before uarch->postRoute(): xilinx fixup_routing rewires LUT ports after LUT-permutation routing
+    // and the final STA can then no longer trace those arcs (falls back to predictDelay).
+    if (const char *dump = getenv("NPNR_DUMP_ARCS")) {
+        set_fast_pip_delays(false);
+        FILE *f = fopen(dump, "w");
+        fprintf(f, "net,drv_type,drv_port,sink_type,sink_port,sx,sy,sz,dx,dy,dz,fanout,delay_ps,traced\n");
+        for (auto &net : nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() || ni->wires.empty())
+                continue;
+            Loc sl = getBelLocation(ni->driver.cell->bel);
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                Loc dl = getBelLocation(usr.cell->bel);
+                // Same traceback as getNetinfoRouteDelay, but report whether it reached the source.
+                WireId src_wire = getCtx()->getNetinfoSourceWire(ni);
+                bool traced = false;
+                for (auto dst_wire : getCtx()->getNetinfoSinkWires(ni, usr)) {
+                    WireId cursor = dst_wire;
+                    while (cursor != WireId() && cursor != src_wire) {
+                        auto it = ni->wires.find(cursor);
+                        if (it == ni->wires.end() || it->second.pip == PipId())
+                            break;
+                        cursor = getPipSrcWire(it->second.pip);
+                    }
+                    traced |= (cursor == src_wire);
+                }
+                fprintf(f, "%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", ni->name.c_str(getCtx()),
+                        getBelType(ni->driver.cell->bel).c_str(getCtx()), ni->driver.port.c_str(getCtx()),
+                        getBelType(usr.cell->bel).c_str(getCtx()), usr.port.c_str(getCtx()), sl.x, sl.y, sl.z, dl.x,
+                        dl.y, dl.z, int(ni->users.entries()), int(getCtx()->getNetinfoRouteDelay(ni, usr)), int(traced));
+            }
+        }
+        fclose(f);
+        log_info("Dumped routed arcs to %s\n", dump);
+        set_fast_pip_delays(true);
+    }
+    // Experiment: env NPNR_PRE_FIXUP_STA runs STA before uarch->postRoute(), while LUT-permutation routes still
+    // trace back to their source (see NPNR_DUMP_ARCS above).
+    if (getenv("NPNR_PRE_FIXUP_STA")) {
+        set_fast_pip_delays(false);
+        log_info("Timing analysis before post-route fixup:\n");
+        timing_analysis(getCtx(), false, true, true, false, false);
+        set_fast_pip_delays(true);
     }
     uarch->postRoute();
     getCtx()->settings[getCtx()->id("route")] = 1;

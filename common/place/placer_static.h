@@ -64,6 +64,8 @@ struct PlacerStaticCfg
     // for calculating timing estimates based on distance
     // estimate = c + mx*dx + my * dy
     delay_t timing_c = 100, timing_mx = 100, timing_my = 100;
+    // optional: estimate from the absolute bel-grid offset instead (overrides c/mx/my)
+    std::function<delay_t(int, int)> delay_fn;
     // groups of cells that should be placed together.
     // groups < logic_groups are logic like LUTs and FFs, further groups for BRAM/DSP/misc
     std::vector<StaticCellGroupCfg> cell_groups;

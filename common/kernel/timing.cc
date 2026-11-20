@@ -24,6 +24,7 @@
 #include <boost/range/adaptor/reversed.hpp>
 #include <deque>
 #include <map>
+#include <sstream>
 #include <utility>
 #include "util.h"
 
@@ -768,6 +769,42 @@ void TimingAnalyser::compute_slack()
     }
 }
 
+void TimingAnalyser::log_domain_pairs() const
+{
+    for (auto &dp : domain_pairs) {
+        auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
+        if (l.is_async() || c.is_async())
+            continue;
+        log_info("      %s -> %s: period %.2f ns, worst slack %.2f ns\n", l.clock.c_str(ctx), c.clock.c_str(ctx),
+                 ctx->getDelayNS(dp.period.minDelay()), ctx->getDelayNS(dp.worst_setup_slack));
+    }
+}
+
+float TimingAnalyser::get_period_ratio(CellPortKey port, bool same_domain_only) const
+{
+    auto clk_period = [&](IdString clk) -> delay_t {
+        auto it = ctx->nets.find(clk);
+        if (it != ctx->nets.end() && it->second->clkconstr)
+            return it->second->clkconstr->period.minDelay();
+        return ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq"));
+    };
+    float ratio = 0;
+    for (auto &pdp : ports.at(port).domain_pairs) {
+        auto &dp = domain_pairs.at(pdp.first);
+        auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
+        if (l.is_async() || c.is_async())
+            continue;
+        delay_t budget = dp.period.minDelay();
+        if (budget <= 0 && same_domain_only)
+            continue;
+        if (budget <= 0)
+            budget = std::min(clk_period(l.clock), clk_period(c.clock));
+        if (budget > 0)
+            ratio = std::max(ratio, float(-pdp.second.setup_slack) / float(budget));
+    }
+    return ratio;
+}
+
 void TimingAnalyser::compute_criticality()
 {
     for (auto p : topological_order) {
@@ -884,6 +921,93 @@ std::vector<PortRef> TimingAnalyser::walk_crit_path(domain_id_t domain_pair, Cel
     } while (!is_startpoint);
 
     return crit_path_rev;
+}
+
+// Experiment: NPNR_REPORT_ENDPOINTS logs the worst slack per endpoint class (cell type + port without index), and the
+// worst path to the first class matching none of the patterns in the env var (comma separated port name prefixes).
+void TimingAnalyser::log_endpoint_classes(domain_id_t domain_pair)
+{
+    const auto &dp = domain_pairs.at(domain_pair);
+    const float period_ns = ctx->getDelayNS(dp.period.minDelay());
+    std::vector<std::string> excluded;
+    {
+        std::string item;
+        std::stringstream ss(getenv("NPNR_REPORT_ENDPOINTS"));
+        while (std::getline(ss, item, ','))
+            excluded.push_back(item);
+    }
+    struct EpClass
+    {
+        delay_t worst = std::numeric_limits<delay_t>::max();
+        int count = 0, failing = 0;
+    };
+    std::map<std::string, EpClass> classes;
+    CellPortKey worst_other;
+    delay_t worst_other_slack = std::numeric_limits<delay_t>::max();
+    int other_failing = 0, excluded_failing = 0;
+    for (const auto &ep : domains.at(dp.key.capture).endpoints) {
+        const auto &pd = ports.at(ep.first);
+        auto fnd = pd.domain_pairs.find(domain_pair);
+        if (fnd == pd.domain_pairs.end())
+            continue;
+        const CellInfo *ci = cell_info(ep.first);
+        const delay_t slack = fnd->second.setup_slack;
+        std::string port = ep.first.port.str(ctx);
+        while (!port.empty() && (isdigit(port.back()) || port.back() == ']' || port.back() == '['))
+            port.pop_back();
+        auto &cls = classes[ci->type.str(ctx) + "." + port];
+        cls.worst = std::min(cls.worst, slack);
+        cls.count++;
+        cls.failing += (-slack > dp.period.minDelay());
+        bool is_excluded = false;
+        for (auto &pat : excluded)
+            is_excluded |= (port.rfind(pat, 0) == 0);
+        if (is_excluded) {
+            excluded_failing += (-slack > dp.period.minDelay());
+        } else {
+            other_failing += (-slack > dp.period.minDelay());
+            if (slack < worst_other_slack) {
+                worst_other_slack = slack;
+                worst_other = ep.first;
+            }
+        }
+    }
+    log_info("Endpoint classes for domain pair %d, period %.2f ns:\n", domain_pair, period_ns);
+    std::vector<std::pair<delay_t, std::string>> sorted;
+    for (auto &cls : classes)
+        sorted.emplace_back(cls.second.worst, cls.first);
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 14); i++) {
+        auto &cls = classes.at(sorted.at(i).second);
+        float slack_ns = ctx->getDelayNS(cls.worst);
+        // setup_slack excludes the period here, so it is minus the path delay
+        log_info("  %-36s delay %7.2f ns -> %6.2f MHz  endpoints %6d failing %6d\n", sorted.at(i).second.c_str(), -slack_ns,
+                 1000.0f / -slack_ns, cls.count, cls.failing);
+    }
+    if (worst_other_slack == std::numeric_limits<delay_t>::max())
+        return;
+    float other_ns = ctx->getDelayNS(worst_other_slack);
+    log_info("  without excluded classes: worst delay %.2f ns -> %.2f MHz; failing endpoints other %d, excluded %d\n",
+             -other_ns, 1000.0f / -other_ns, other_failing, excluded_failing);
+    auto path = build_critical_path_report(domain_pair, worst_other, true);
+    float logic = 0, routing = 0, longest = 0;
+    int hops = 0;
+    std::string first, last;
+    for (auto &seg : path.segments) {
+        float d = ctx->getDelayNS(seg.delay);
+        if (seg.type == CriticalPath::Segment::Type::ROUTING) {
+            routing += d;
+            longest = std::max(longest, d);
+            hops++;
+        } else {
+            logic += d;
+        }
+        if (first.empty())
+            first = seg.from.first.str(ctx);
+        last = seg.to.first.str(ctx) + "." + seg.to.second.str(ctx);
+    }
+    log_info("  worst other path: logic %.2f routing %.2f hops %d longest hop %.2f: %s -> %s\n", logic, routing, hops,
+             longest, first.c_str(), last.c_str());
 }
 
 CriticalPath TimingAnalyser::build_critical_path_report(domain_id_t domain_pair, CellPortKey endpoint,
@@ -1122,6 +1246,8 @@ void TimingAnalyser::build_crit_path_reports()
             clock_reports[launch.clock] = build_critical_path_report(i, worst_endpoint.at(0), true);
 
             empty_clocks.erase(launch.clock);
+            if (getenv("NPNR_REPORT_ENDPOINTS") != nullptr && !setup_only)
+                log_endpoint_classes(i);
         }
     }
 

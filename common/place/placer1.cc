@@ -315,7 +315,9 @@ class SAPlacer
             else
                 n_no_progress++;
 
-            if (temp <= 1e-7 && n_no_progress >= (refine ? 1 : 5)) {
+            // Experiment: env NPNR_REFINE_PATIENCE = iterations without progress before refinement stops.
+            static const int refine_patience = getenv("NPNR_REFINE_PATIENCE") ? atoi(getenv("NPNR_REFINE_PATIENCE")) : 1;
+            if (temp <= 1e-7 && n_no_progress >= (refine ? refine_patience : 5)) {
                 log_info("  at iteration #%d: temp = %f, timing cost = "
                          "%.0f, wirelen = %.0f \n",
                          iter, temp, double(curr_timing_cost), double(curr_wirelen_cost));
@@ -1213,7 +1215,8 @@ class SAPlacer
     Context *ctx;
     float temp = 10;
     float crit_exp = 8;
-    float lambda = 0.5;
+    // Experiment: env NPNR_PLACER1_LAMBDA = timing vs wirelength balance (default 0.5).
+    float lambda = getenv("NPNR_PLACER1_LAMBDA") ? atof(getenv("NPNR_PLACER1_LAMBDA")) : 0.5f;
     bool improved = false;
     int n_move, n_accept;
     int diameter = 35, max_x = 1, max_y = 1;
