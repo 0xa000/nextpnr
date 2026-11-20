@@ -101,6 +101,11 @@ struct TimingAnalyser
 
     // Debug: log period and worst setup slack of every synchronous domain pair.
     void log_domain_pairs() const;
+    // Launch and capture clock of the port's synchronous domain pair with the highest criticality (empty if none).
+    std::pair<IdString, IdString> get_worst_crit_clocks(CellPortKey port) const;
+    // Pressure of the port's most critical synchronous domain pair: that pair's worst path delay divided by its
+    // budget (the pair's period; for a cross-clock pair the faster clock's period). 0 if the port has none.
+    float get_domain_pressure(CellPortKey port) const;
     void log_endpoint_classes(domain_id_t domain_pair);
     // Experiment: worst (path delay / clock period) over the port's synchronous domain pairs; cross-clock pairs
     // use the faster of the two clocks' periods.

@@ -488,6 +488,12 @@ class StaticPlacer
     // 0: every active arc carries the full weight (a fanout-128 net pulls 128x a two-pin net); 1: divided by
     // sqrt(active arcs of the net); 2: divided by the number of active arcs (net total = one critical two-pin net)
     const int arc_norm = getenv("NPNR_STATIC_ARC_NORM") ? atoi(getenv("NPNR_STATIC_ARC_NORM")) : 0;
+    // Pressure gate (NPNR_STATIC_ARC_GATE_LO/HI): an arc's weight is scaled by how far its domain pair's estimated
+    // worst delay sits above its period budget, 0 at or below LO times the budget, 1 at or above HI times. Domains
+    // with slack to spare then stop pulling, and start again only as they approach failure. Off when LO is unset.
+    const bool arc_gate = getenv("NPNR_STATIC_ARC_GATE_LO") != nullptr;
+    const float arc_gate_lo = arc_gate ? atof(getenv("NPNR_STATIC_ARC_GATE_LO")) : 0.0f;
+    const float arc_gate_hi = getenv("NPNR_STATIC_ARC_GATE_HI") ? atof(getenv("NPNR_STATIC_ARC_GATE_HI")) : 1.2f;
     // per movable cell (index = udata): (pseudo-net index, port index within it)
     std::vector<std::vector<std::pair<int, int>>> arc_nets_of_cell;
 
@@ -1445,8 +1451,14 @@ class StaticPlacer
             for (auto &net : nets) {
                 if (!net.pseudo)
                     continue;
-                float crit = port_crit(CellPortKey(net.ports.at(0).ref));
+                CellPortKey sink_key(net.ports.at(0).ref);
+                float crit = port_crit(sink_key);
                 net.weight = (crit >= arc_crit_thr) ? arc_scale * tmg_weight * std::pow(crit, tmg_exp) : 0.0f;
+                if (net.weight != 0 && arc_gate) {
+                    float p = tmg.get_domain_pressure(sink_key);
+                    float g = (p - arc_gate_lo) / (arc_gate_hi - arc_gate_lo);
+                    net.weight *= std::max(0.0f, std::min(1.0f, g));
+                }
                 if (net.weight != 0) {
                     active++;
                     active_per_net.at(net.ni->udata)++;
@@ -1460,6 +1472,25 @@ class StaticPlacer
                     net.weight /= (arc_norm == 1) ? std::sqrt(n) : n;
                 }
             log_info("    %d timing arc pseudo-nets active\n", active);
+            // Measurement (env NPNR_STATIC_ARC_DEBUG): which clock domains the active arcs belong to, against
+            // each domain pair's estimated worst delay and period.
+            if (getenv("NPNR_STATIC_ARC_DEBUG")) {
+                tmg.log_domain_pairs();
+                dict<std::pair<IdString, IdString>, std::pair<int, double>> by_dom;
+                for (auto &net : nets) {
+                    if (!net.pseudo || net.weight == 0)
+                        continue;
+                    auto clks = tmg.get_worst_crit_clocks(CellPortKey(net.ports.at(0).ref));
+                    auto &e = by_dom[clks];
+                    e.first++;
+                    e.second += net.weight;
+                }
+                for (auto &e : by_dom)
+                    log_info("      active arcs %s -> %s: %d, total weight %.0f\n",
+                             e.first.first == IdString() ? "?" : e.first.first.c_str(ctx),
+                             e.first.second == IdString() ? "?" : e.first.second.c_str(ctx), e.second.first,
+                             e.second.second);
+            }
         }
         if (tmg_ratio) {
             worst_ratio = 1e-3;
