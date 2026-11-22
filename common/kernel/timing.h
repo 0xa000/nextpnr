@@ -106,6 +106,10 @@ struct TimingAnalyser
     // Pressure of the port's most critical synchronous domain pair: that pair's worst path delay divided by its
     // budget (the pair's period; for a cross-clock pair the faster clock's period). 0 if the port has none.
     float get_domain_pressure(CellPortKey port) const;
+    // Knee criticality: for each synchronous domain pair of the port, the path delay through the port over the
+    // pair's budget, mapped to 0 at (1 - margin), 1 at the budget and above; the maximum over the pairs. Unlike
+    // get_criticality this sees the clock period, so a domain with slack to spare has no critical ports.
+    float get_knee_crit(CellPortKey port, float margin) const;
     void log_endpoint_classes(domain_id_t domain_pair);
     // Experiment: worst (path delay / clock period) over the port's synchronous domain pairs; cross-clock pairs
     // use the faster of the two clocks' periods.
@@ -236,6 +240,8 @@ struct TimingAnalyser
         delay_t worst_setup_slack, worst_hold_slack;
     };
 
+    // Period budget of a domain pair: its period, or for a cross-clock pair the faster clock's period.
+    delay_t domain_pair_budget(const PerDomainPair &dp) const;
     CellInfo *cell_info(const CellPortKey &key);
     PortInfo &port_info(const CellPortKey &key);
 

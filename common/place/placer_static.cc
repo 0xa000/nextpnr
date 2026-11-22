@@ -494,6 +494,16 @@ class StaticPlacer
     const bool arc_gate = getenv("NPNR_STATIC_ARC_GATE_LO") != nullptr;
     const float arc_gate_lo = arc_gate ? atof(getenv("NPNR_STATIC_ARC_GATE_LO")) : 0.0f;
     const float arc_gate_hi = getenv("NPNR_STATIC_ARC_GATE_HI") ? atof(getenv("NPNR_STATIC_ARC_GATE_HI")) : 1.2f;
+    // Knee criticality for the arcs (NPNR_STATIC_ARC_KNEE=<margin>): weight = scale * tmg_weight * knee^exp where knee
+    // is the sink's path delay over its period budget mapped to 0 at (1 - margin) and 1 at the budget. Replaces the
+    // criticality threshold and the pressure gate, which approximated this in two factors.
+    const bool arc_knee = getenv("NPNR_STATIC_ARC_KNEE") != nullptr;
+    const float arc_knee_margin = arc_knee ? atof(getenv("NPNR_STATIC_ARC_KNEE")) : 0.3f;
+    // Diagnostic: stop after this many timing updates (NPNR_STATIC_EXIT_AFTER_TIMING=<n>), for quick checks of what
+    // the criticality selects.
+    const int exit_after_timing =
+            getenv("NPNR_STATIC_EXIT_AFTER_TIMING") ? atoi(getenv("NPNR_STATIC_EXIT_AFTER_TIMING")) : 0;
+    int timing_updates = 0;
     // per movable cell (index = udata): (pseudo-net index, port index within it)
     std::vector<std::vector<std::pair<int, int>>> arc_nets_of_cell;
 
@@ -1452,9 +1462,14 @@ class StaticPlacer
                 if (!net.pseudo)
                     continue;
                 CellPortKey sink_key(net.ports.at(0).ref);
-                float crit = port_crit(sink_key);
-                net.weight = (crit >= arc_crit_thr) ? arc_scale * tmg_weight * std::pow(crit, tmg_exp) : 0.0f;
-                if (net.weight != 0 && arc_gate) {
+                if (arc_knee) {
+                    float k = tmg.get_knee_crit(sink_key, arc_knee_margin);
+                    net.weight = (k > 0) ? arc_scale * tmg_weight * std::pow(k, tmg_exp) : 0.0f;
+                } else {
+                    float crit = port_crit(sink_key);
+                    net.weight = (crit >= arc_crit_thr) ? arc_scale * tmg_weight * std::pow(crit, tmg_exp) : 0.0f;
+                }
+                if (net.weight != 0 && arc_gate && !arc_knee) {
                     float p = tmg.get_domain_pressure(sink_key);
                     float g = (p - arc_gate_lo) / (arc_gate_hi - arc_gate_lo);
                     net.weight *= std::max(0.0f, std::min(1.0f, g));
@@ -1490,6 +1505,21 @@ class StaticPlacer
                              e.first.first == IdString() ? "?" : e.first.first.c_str(ctx),
                              e.first.second == IdString() ? "?" : e.first.second.c_str(ctx), e.second.first,
                              e.second.second);
+                int hifo = 0, hifo_nets = 0;
+                std::vector<char> seen(ctx->nets.size() + 1, 0);
+                for (auto &net : nets)
+                    if (net.pseudo && net.weight != 0 && int(net.ni->users.entries()) >= 64) {
+                        hifo++;
+                        if (!seen.at(net.ni->udata)) {
+                            seen.at(net.ni->udata) = 1;
+                            hifo_nets++;
+                        }
+                    }
+                log_info("      active arcs on nets with fanout >= 64: %d (on %d nets)\n", hifo, hifo_nets);
+            }
+            if (exit_after_timing > 0 && ++timing_updates >= exit_after_timing) {
+                log_info("NPNR_STATIC_EXIT_AFTER_TIMING: stopping after timing update %d\n", timing_updates);
+                exit(0);
             }
         }
         if (tmg_ratio) {
