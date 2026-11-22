@@ -1076,12 +1076,17 @@ class StaticPlacer
             double d_min_max = port_grad(nd, pd);
             float crit = 0.0;
             if (cfg.timing_driven) {
+                // Experiment (NPNR_STATIC_TMG_KNEE=<margin>): the net weights use the same period-aware knee
+                // criticality as the arc pseudo-nets, instead of the per-domain relative criticality.
+                auto net_crit = [&](CellPortKey key) {
+                    return tmg_knee ? tmg.get_knee_crit(key, tmg_knee_margin) : port_crit(key);
+                };
                 if (port.second.type == PORT_IN) {
-                    crit = port_crit(CellPortKey(cell->name, port.first));
+                    crit = net_crit(CellPortKey(cell->name, port.first));
                 } else if (port.second.type == PORT_OUT) {
                     if (ni && ni->users.entries() < 5) {
                         for (auto usr : ni->users)
-                            crit = std::max(crit, port_crit(CellPortKey(usr)));
+                            crit = std::max(crit, net_crit(CellPortKey(usr)));
                     }
                 }
             }
@@ -1095,6 +1100,8 @@ class StaticPlacer
 
     // Experiment: env NPNR_STATIC_TMG_WEIGHT / NPNR_STATIC_TMG_EXP override the timing weight 1 + 5 * crit^2.
     float tmg_weight = getenv("NPNR_STATIC_TMG_WEIGHT") ? atof(getenv("NPNR_STATIC_TMG_WEIGHT")) : 5.0f;
+    const bool tmg_knee = getenv("NPNR_STATIC_TMG_KNEE") != nullptr;
+    const float tmg_knee_margin = tmg_knee ? atof(getenv("NPNR_STATIC_TMG_KNEE")) : 0.2f;
     float tmg_exp = getenv("NPNR_STATIC_TMG_EXP") ? atof(getenv("NPNR_STATIC_TMG_EXP")) : 2.0f;
 
     // Experiment: env NPNR_STATIC_TMG_SLACK makes criticality global and period-aware: real setup slack (period
