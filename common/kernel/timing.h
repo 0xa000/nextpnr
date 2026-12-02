@@ -244,6 +244,8 @@ struct TimingAnalyser
         bool related = false, false_path = false;
     };
     bool is_clock_false_path(IdString launch_clock, IdString capture_clock) const;
+    bool is_synchronizer_input(CellPortKey port, IdString capture_clock);
+    pool<CellPortKey> sync_inputs;
     // pair that takes no part in criticality: asynchronous or excluded by a timing exception
     bool untimed_pair(const PerDomainPair &dp) const
     {

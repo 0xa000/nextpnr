@@ -232,6 +232,7 @@ void TimingAnalyser::topo_sort()
 
 void TimingAnalyser::setup_port_domains()
 {
+    sync_inputs.clear();
     for (auto &d : domains) {
         d.startpoints.clear();
         d.endpoints.clear();
@@ -288,8 +289,15 @@ void TimingAnalyser::setup_port_domains()
                     for (auto &fanout : pd.cell_arcs) {
                         domain_id_t dom;
                         // registered inputs are endpoints
-                        if (fanout.type == CellArc::SETUP)
+                        if (fanout.type == CellArc::SETUP) {
                             dom = domain_id(port.cell, fanout.other_port, fanout.edge);
+                            // the first stage of a synchronizer only receives data from other clocks:
+                            // not a timed endpoint (as the constraints shipped with Xilinx XPM CDC do)
+                            if (is_synchronizer_input(port, domains.at(dom).key.clock)) {
+                                dom = async_clock_id;
+                                sync_inputs.insert(port);
+                            }
+                        }
                         else if (fanout.type == CellArc::ENDPOINT)
                             dom = async_clock_id;
                         else
@@ -1382,6 +1390,35 @@ void TimingAnalyser::build_crit_path_reports()
         build_related_clock_reports(delay_by_domain);
 }
 
+// With timing/relatedClocks, a data input of a register marked ASYNC_REG (on the net it
+// drives, which is where synthesis keeps the attribute) whose arrivals all come from other
+// clocks is the input of a clock domain crossing synchronizer.
+bool TimingAnalyser::is_synchronizer_input(CellPortKey port, IdString capture_clock)
+{
+    if (!ctx->setting<bool>("timing/relatedClocks", false))
+        return false;
+    auto &pd = ports.at(port);
+    if (pd.arrival.empty())
+        return false;
+    for (auto &arr : pd.arrival) {
+        auto &key = domains.at(arr.first).key;
+        if (!key.is_async() && key.clock == capture_clock)
+            return false;
+    }
+    const CellInfo *ci = cell_info(port);
+    for (auto &p : ci->ports) {
+        if (p.second.type != PORT_OUT || p.second.net == nullptr)
+            continue;
+        auto found = p.second.net->attrs.find(ctx->id("ASYNC_REG"));
+        if (found == p.second.net->attrs.end())
+            continue;
+        const Property &v = found->second;
+        if (v.is_string ? (v.as_string() == "TRUE" || v.as_string() == "true" || v.as_string() == "1") : v.as_bool())
+            return true;
+    }
+    return false;
+}
+
 bool TimingAnalyser::is_clock_false_path(IdString launch_clock, IdString capture_clock) const
 {
     auto clock_of = [&](IdString net) -> const ClockConstraint * {
@@ -1437,6 +1474,9 @@ void TimingAnalyser::build_related_clock_reports(const dict<domain_id_t, delay_t
         rp.path = build_critical_path_report(i, worst_endpoint.at(0), true);
         related.push_back(std::move(rp));
     }
+    if (!sync_inputs.empty())
+        log_info("%d synchronizer input(s) (ASYNC_REG registers fed only from other clocks) are not timed\n",
+                 int(sync_inputs.size()));
     std::sort(related.begin(), related.end(), [](const auto &a, const auto &b) {
         return (a.requirement - a.delay) < (b.requirement - b.delay);
     });
