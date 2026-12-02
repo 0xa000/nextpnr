@@ -239,8 +239,16 @@ struct TimingAnalyser
         ClockDomainPairKey key;
         DelayPair period{0};
         delay_t worst_setup_slack, worst_hold_slack;
+        // timing/relatedClocks: a cross-clock pair between related clocks, whose period is the
+        // setup requirement (edge separation); or a pair excluded by a timing exception
+        bool related = false, false_path = false;
     };
     bool is_clock_false_path(IdString launch_clock, IdString capture_clock) const;
+    // pair that takes no part in criticality: asynchronous or excluded by a timing exception
+    bool untimed_pair(const PerDomainPair &dp) const
+    {
+        return dp.false_path || domains.at(dp.key.launch).key.is_async() || domains.at(dp.key.capture).key.is_async();
+    }
 
     // Period budget of a domain pair: its period, or for a cross-clock pair the faster clock's period.
     delay_t domain_pair_budget(const PerDomainPair &dp) const;

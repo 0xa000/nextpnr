@@ -316,11 +316,28 @@ void TimingAnalyser::setup_port_domains()
         // If there are loops, repeat the process until a fixed point is reached, as there might be unusual ways to
         // visit points, which would result in a missing domain key and therefore crash later on
     } while (have_loops && updated_domains);
+    const bool time_related = ctx->setting<bool>("timing/relatedClocks", false);
     for (auto &dp : domain_pairs) {
         auto &launch_data = domains.at(dp.key.launch);
         auto &capture_data = domains.at(dp.key.capture);
-        if (launch_data.key.clock != capture_data.key.clock)
+        if (launch_data.key.clock != capture_data.key.clock) {
+            if (!time_related || launch_data.key.is_async() || capture_data.key.is_async())
+                continue;
+            auto lc = ctx->nets.find(launch_data.key.clock), cc = ctx->nets.find(capture_data.key.clock);
+            if (lc == ctx->nets.end() || cc == ctx->nets.end() || !lc->second->clkconstr || !cc->second->clkconstr)
+                continue;
+            if (is_clock_false_path(launch_data.key.clock, capture_data.key.clock)) {
+                dp.false_path = true;
+                continue;
+            }
+            delay_t setup, hold;
+            if (get_clock_requirement(*lc->second->clkconstr, launch_data.key.edge == FALLING_EDGE,
+                                      *cc->second->clkconstr, capture_data.key.edge == FALLING_EDGE, setup, hold)) {
+                dp.period = DelayPair(setup);
+                dp.related = true;
+            }
             continue;
+        }
         IdString clk = launch_data.key.clock;
         delay_t period = ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq"));
         if (ctx->nets.count(clk)) {
@@ -758,7 +775,7 @@ void TimingAnalyser::compute_slack()
             if (!setup_only)
                 pdp.second.hold_slack = arr.value.minDelay() - req.value.maxDelay() + clock_to_clock;
             pdp.second.max_path_length = arr.path_length + req.path_length;
-            if (dp.key.launch == dp.key.capture)
+            if (dp.key.launch == dp.key.capture || dp.related)
                 pd.worst_setup_slack = std::min(pd.worst_setup_slack, dp.period.minDelay() + pdp.second.setup_slack);
             dp.worst_setup_slack = std::min(dp.worst_setup_slack, pdp.second.setup_slack);
             if (!setup_only) {
@@ -773,7 +790,7 @@ void TimingAnalyser::log_domain_pairs() const
 {
     for (auto &dp : domain_pairs) {
         auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
-        if (l.is_async() || c.is_async())
+        if (untimed_pair(dp))
             continue;
         log_info("      %s -> %s: period %.2f ns, worst slack %.2f ns\n", l.clock.c_str(ctx), c.clock.c_str(ctx),
                  ctx->getDelayNS(dp.period.minDelay()), ctx->getDelayNS(dp.worst_setup_slack));
@@ -787,7 +804,7 @@ std::pair<IdString, IdString> TimingAnalyser::get_worst_crit_clocks(CellPortKey 
     for (auto &pdp : ports.at(port).domain_pairs) {
         auto &dp = domain_pairs.at(pdp.first);
         auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
-        if (l.is_async() || c.is_async())
+        if (untimed_pair(dp))
             continue;
         if (pdp.second.criticality > best) {
             best = pdp.second.criticality;
@@ -817,8 +834,7 @@ float TimingAnalyser::get_domain_pressure(CellPortKey port) const
     float best = -1, pressure = 0;
     for (auto &pdp : ports.at(port).domain_pairs) {
         auto &dp = domain_pairs.at(pdp.first);
-        auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
-        if (l.is_async() || c.is_async())
+        if (untimed_pair(dp))
             continue;
         if (pdp.second.criticality <= best)
             continue;
@@ -835,8 +851,7 @@ float TimingAnalyser::get_knee_crit(CellPortKey port, float margin) const
     float crit = 0;
     for (auto &pdp : ports.at(port).domain_pairs) {
         auto &dp = domain_pairs.at(pdp.first);
-        auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
-        if (l.is_async() || c.is_async())
+        if (untimed_pair(dp))
             continue;
         delay_t budget = domain_pair_budget(dp);
         if (budget <= 0)
@@ -861,7 +876,7 @@ float TimingAnalyser::get_period_ratio(CellPortKey port, bool same_domain_only) 
     for (auto &pdp : ports.at(port).domain_pairs) {
         auto &dp = domain_pairs.at(pdp.first);
         auto &l = domains.at(dp.key.launch).key, &c = domains.at(dp.key.capture).key;
-        if (l.is_async() || c.is_async())
+        if (untimed_pair(dp))
             continue;
         delay_t budget = dp.period.minDelay();
         if (budget <= 0 && same_domain_only)
@@ -880,12 +895,17 @@ void TimingAnalyser::compute_criticality()
         auto &pd = ports.at(p);
         for (auto &pdp : pd.domain_pairs) {
             auto &dp = domain_pairs.at(pdp.first);
-            // Do not set criticality for asynchronous paths
-            if (domains.at(dp.key.launch).key.is_async() || domains.at(dp.key.capture).key.is_async())
+            // Do not set criticality for asynchronous paths, or paths excluded by a timing exception
+            if (untimed_pair(dp))
                 continue;
 
             float crit =
                     1.0f - (float(pdp.second.setup_slack) - float(dp.worst_setup_slack)) / float(-dp.worst_setup_slack);
+            // Between related clocks, criticality is the path delay against the edge separation: a
+            // crossing with slack to spare is not critical just because it is the worst of its pair.
+            // (Required times are normalised to zero, so minus the slack is the path delay.)
+            if (dp.related)
+                crit = float(-pdp.second.setup_slack) / float(dp.period.minDelay());
             crit = std::min(crit, 1.0f);
             crit = std::max(crit, 0.0f);
             pdp.second.criticality = crit;
