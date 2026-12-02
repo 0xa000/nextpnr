@@ -165,6 +165,9 @@ struct XilinxImpl : HimbaechelAPI
     // Timing of LUTs used as shift registers or distributed RAM (see xilinx.cc)
     TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const override;
     TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override;
+    // EXPERIMENT ONLY: NPNR_SRL_TMG=post enables the SRL/LUTRAM model only for the final
+    // (post-route) report, so placements match runs without it; NPNR_SRL_TMG=off disables it
+    bool srl_timing_enabled = true;
 
     // Misc utility functions
     const XlnxTileInstExtraDataPOD *tile_extra_data(int tile) const;

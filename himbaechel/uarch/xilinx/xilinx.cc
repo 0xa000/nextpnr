@@ -97,6 +97,8 @@ void XilinxImpl::init(Context *ctx)
 {
     h.init(ctx);
     HimbaechelAPI::init(ctx);
+    if (const char *m = getenv("NPNR_SRL_TMG"))
+        srl_timing_enabled = std::string(m) != "post" && std::string(m) != "off";
 
     use_delay_table = getenv("NPNR_DELAY_TABLE") != nullptr;
     use_route_table = getenv("NPNR_ROUTE_TABLE") != nullptr;
@@ -533,6 +535,13 @@ void XilinxImpl::preRoute()
 
 void XilinxImpl::postRoute()
 {
+    if (const char *m = getenv("NPNR_SRL_TMG")) {
+        if (std::string(m) == "post") {
+            srl_timing_enabled = true;
+            log_info("Timing analysis with the SRL/LUTRAM timing model (NPNR_SRL_TMG=post):\n");
+            timing_analysis(ctx, false, true, true, false, false);
+        }
+    }
     if (getenv("NPNR_PROBE_CRIT"))
         probe_critical_routes();
     fixup_routing();
@@ -710,7 +719,7 @@ static bool is_lut_srl_or_dram(const CellInfo *cell, bool &srl)
 TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
 {
     bool srl;
-    if (is_lut_srl_or_dram(cell, srl) && cell->getPort(id_CLK) != nullptr) {
+    if (srl_timing_enabled && is_lut_srl_or_dram(cell, srl) && cell->getPort(id_CLK) != nullptr) {
         if (port == id_O6 || port == id_O5 || port == id_DI1 || port == id_DI2) {
             clockInfoCount = 1;
             return (port == id_O6 || port == id_O5) ? TMG_REGISTER_OUTPUT : TMG_REGISTER_INPUT;
@@ -722,7 +731,8 @@ TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString po
 TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdString port, int index) const
 {
     bool srl;
-    if (is_lut_srl_or_dram(cell, srl) && (port == id_O6 || port == id_O5 || port == id_DI1 || port == id_DI2)) {
+    if (srl_timing_enabled && is_lut_srl_or_dram(cell, srl) &&
+        (port == id_O6 || port == id_O5 || port == id_DI1 || port == id_DI2)) {
         TimingClockingInfo info;
         info.clock_port = id_CLK;
         info.edge = RISING_EDGE;

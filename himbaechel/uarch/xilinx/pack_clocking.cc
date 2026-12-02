@@ -510,7 +510,10 @@ void XilinxPacker::generate_constraints()
 
                 const NetInfo *clkfb = ci->getPort(id_CLKFBIN);
                 // feedback may be routed through a global buffer (deskewed feedback)
-                if (clkfb && clkfb->driver.cell && clkfb->driver.cell != ci &&
+                // EXPERIMENT ONLY (test worktree): NPNR_RELCLK_LEGACY=1 reproduces the old constraint
+                // derivation so placements match earlier runs exactly
+                static const bool relclk_legacy = getenv("NPNR_RELCLK_LEGACY") != nullptr;
+                if (!relclk_legacy && clkfb && clkfb->driver.cell && clkfb->driver.cell != ci &&
                     clkfb->driver.cell->type == id_BUFGCTRL && clkfb->driver.port == id_O)
                     clkfb = clkfb->driver.cell->getPort(id_I0);
                 if (!clkfb || clkfb->driver.cell != ci)
@@ -570,7 +573,7 @@ void XilinxPacker::generate_constraints()
                             rel = ClockRelation();
                     }
                     for (bool inverted : {false, true}) {
-                        if (inverted && (ci->type != id_MMCME2_ADV_MMCME2_ADV || i > 3))
+                        if (inverted && (relclk_legacy || ci->type != id_MMCME2_ADV_MMCME2_ADV || i > 3))
                             continue; // only MMCM CLKOUT0..3 have complementary outputs
                         auto port = ctx->idf(inverted ? "CLKOUT%dB" : "CLKOUT%d", i);
                         if (!ci->getPort(port))
