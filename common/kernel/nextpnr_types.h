@@ -369,12 +369,59 @@ struct CellInfo : ArchCellInfo
                        int new_offset, bool new_brackets, int width);
 };
 
+// Exact non-negative rational number, used to relate generated clocks to the
+// clock they are derived from without accumulating floating point error
+// through cascaded PLLs/MMCMs.
+struct ClockRatio
+{
+    int64_t num = 0, den = 1;
+
+    ClockRatio() = default;
+    ClockRatio(int64_t num, int64_t den = 1);
+    bool valid() const { return den > 0; }
+    double value() const { return double(num) / double(den); }
+    ClockRatio operator+(const ClockRatio &other) const;
+    ClockRatio operator-(const ClockRatio &other) const;
+    ClockRatio operator*(const ClockRatio &other) const;
+    ClockRatio operator/(const ClockRatio &other) const;
+    bool operator==(const ClockRatio &other) const { return num == other.num && den == other.den; }
+    // x mod m for m > 0, result in [0, m)
+    ClockRatio mod(const ClockRatio &m) const;
+    // largest r such that both a and b are integer multiples of r
+    static ClockRatio gcd(const ClockRatio &a, const ClockRatio &b);
+    // round a floating point value to a multiple of 1/den
+    static ClockRatio from_double(double v, int64_t den);
+};
+
+// Relationship of a clock to a root clock (a user-constrained clock that is not
+// itself derived from another one). Clocks that share a root have a fixed phase
+// relationship, so paths between them can be timed against the actual edge
+// separation instead of being left unconstrained.
+struct ClockRelation
+{
+    IdString root;      // net carrying the root clock; empty = no known relation
+    delay_t root_period = 0;
+    ClockRatio period;  // in units of root_period
+    ClockRatio offset;  // first rising edge after t=0 (root rising edge), units of root_period
+
+    bool valid() const { return root != IdString() && period.valid() && offset.valid() && period.num > 0; }
+};
+
 struct ClockConstraint
 {
     DelayPair high;
     DelayPair low;
     DelayPair period;
+    ClockRelation relation;
 };
+
+// Setup requirement between two related clocks: the smallest positive time from
+// a launch edge to a capture edge, over all edge pairs. Hold requirement: the
+// latest capture edge at or before the launch edge, relative to it (<= 0).
+// Falling edges are modelled as rising edge + period/2 (50% duty cycle).
+// Returns false if the clocks are not related (different or no root).
+bool get_clock_requirement(const ClockConstraint &launch, bool launch_falling, const ClockConstraint &capture,
+                           bool capture_falling, delay_t &setup, delay_t &hold);
 
 struct ClockFmax
 {

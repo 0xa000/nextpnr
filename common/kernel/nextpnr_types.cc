@@ -194,4 +194,125 @@ Loc CellInfo::getLocation() const
     }
 }
 
+
+static int64_t clock_ratio_gcd(int64_t a, int64_t b)
+{
+    a = a < 0 ? -a : a;
+    b = b < 0 ? -b : b;
+    while (b != 0) {
+        int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+// Denominators beyond this mean the relation is not usefully representable
+// (e.g. an irrational-looking cascade); treat the result as invalid.
+static constexpr int64_t clock_ratio_max_den = int64_t(1) << 40;
+
+ClockRatio::ClockRatio(int64_t n, int64_t d)
+{
+    if (d == 0) {
+        num = 0;
+        den = 0; // invalid
+        return;
+    }
+    if (d < 0) {
+        n = -n;
+        d = -d;
+    }
+    int64_t g = clock_ratio_gcd(n, d);
+    if (g == 0)
+        g = 1;
+    num = n / g;
+    den = d / g;
+    if (den > clock_ratio_max_den)
+        den = 0;
+}
+
+ClockRatio ClockRatio::operator+(const ClockRatio &o) const
+{
+    if (!valid() || !o.valid())
+        return ClockRatio(0, 0);
+    int64_t g = clock_ratio_gcd(den, o.den);
+    return ClockRatio(num * (o.den / g) + o.num * (den / g), (den / g) * o.den);
+}
+
+ClockRatio ClockRatio::operator-(const ClockRatio &o) const { return *this + ClockRatio(-o.num, o.den); }
+
+ClockRatio ClockRatio::operator*(const ClockRatio &o) const
+{
+    if (!valid() || !o.valid())
+        return ClockRatio(0, 0);
+    int64_t g1 = clock_ratio_gcd(num, o.den), g2 = clock_ratio_gcd(o.num, den);
+    g1 = g1 ? g1 : 1;
+    g2 = g2 ? g2 : 1;
+    return ClockRatio((num / g1) * (o.num / g2), (den / g2) * (o.den / g1));
+}
+
+ClockRatio ClockRatio::operator/(const ClockRatio &o) const
+{
+    if (!valid() || !o.valid() || o.num == 0)
+        return ClockRatio(0, 0);
+    return *this * ClockRatio(o.den, o.num);
+}
+
+ClockRatio ClockRatio::mod(const ClockRatio &m) const
+{
+    if (!valid() || !m.valid() || m.num <= 0)
+        return ClockRatio(0, 0);
+    // bring both to a common denominator, then integer modulo
+    int64_t g = clock_ratio_gcd(den, m.den);
+    int64_t d = (den / g) * m.den;
+    int64_t a = num * (d / den), b = m.num * (d / m.den);
+    int64_t r = a % b;
+    if (r < 0)
+        r += b;
+    return ClockRatio(r, d);
+}
+
+ClockRatio ClockRatio::gcd(const ClockRatio &a, const ClockRatio &b)
+{
+    if (!a.valid() || !b.valid())
+        return ClockRatio(0, 0);
+    // gcd(a/b, c/d) = gcd(a*d, c*b) / (b*d), reduced via the common denominator
+    int64_t g = clock_ratio_gcd(a.den, b.den);
+    int64_t d = (a.den / g) * b.den;
+    return ClockRatio(clock_ratio_gcd(a.num * (d / a.den), b.num * (d / b.den)), d);
+}
+
+ClockRatio ClockRatio::from_double(double v, int64_t d)
+{
+    double scaled = v * double(d);
+    return ClockRatio(int64_t(scaled < 0 ? scaled - 0.5 : scaled + 0.5), d);
+}
+
+bool get_clock_requirement(const ClockConstraint &launch, bool launch_falling, const ClockConstraint &capture,
+                           bool capture_falling, delay_t &setup, delay_t &hold)
+{
+    const ClockRelation &l = launch.relation, &c = capture.relation;
+    if (!l.valid() || !c.valid() || l.root != c.root)
+        return false;
+    ClockRatio lo = l.offset, co = c.offset;
+    if (launch_falling)
+        lo = lo + l.period * ClockRatio(1, 2);
+    if (capture_falling)
+        co = co + c.period * ClockRatio(1, 2);
+    // Edge times are lo + i*Pl and co + j*Pc; their differences are exactly
+    // (co - lo) + k*gcd(Pl, Pc) for all integers k.
+    ClockRatio g = ClockRatio::gcd(l.period, c.period);
+    ClockRatio s = (co - lo).mod(g);
+    if (!g.valid() || !s.valid())
+        return false;
+    if (s.num == 0)
+        s = g;
+    ClockRatio h = s - g; // latest capture edge at or before the launch edge
+    setup = delay_t(s.value() * double(l.root_period) + 0.5);
+    hold = delay_t(h.value() * double(l.root_period) - 0.5);
+    if (h.num == 0)
+        hold = 0;
+    return true;
+}
+
 NEXTPNR_NAMESPACE_END
