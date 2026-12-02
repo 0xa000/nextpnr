@@ -1357,6 +1357,69 @@ void TimingAnalyser::build_crit_path_reports()
     };
 
     std::sort(xclock_reports.begin(), xclock_reports.end(), cmp_crit_path);
+
+    if (ctx->setting<bool>("timing/reportRelatedClocks", false))
+        build_related_clock_reports(delay_by_domain);
+}
+
+bool TimingAnalyser::is_clock_false_path(IdString launch_clock, IdString capture_clock) const
+{
+    auto clock_of = [&](IdString net) -> const ClockConstraint * {
+        auto found = ctx->nets.find(net);
+        return found == ctx->nets.end() ? nullptr : found->second->clkconstr.get();
+    };
+    // two clock nets carry the same clock if their relations coincide
+    auto same_clock = [&](IdString a, IdString b) {
+        if (a == b)
+            return true;
+        const ClockConstraint *ca = clock_of(a), *cb = clock_of(b);
+        if (ca == nullptr || cb == nullptr || !ca->relation.valid() || !cb->relation.valid())
+            return false;
+        return ca->relation.root == cb->relation.root && ca->relation.period == cb->relation.period &&
+               ca->relation.offset == cb->relation.offset;
+    };
+    for (auto &fp : ctx->clock_false_paths)
+        if (same_clock(fp.first, launch_clock) && same_clock(fp.second, capture_clock))
+            return true;
+    return false;
+}
+
+void TimingAnalyser::build_related_clock_reports(const dict<domain_id_t, delay_t> &delay_by_domain)
+{
+    auto &related = result.related_clock_paths;
+    related.clear();
+
+    auto clock_of = [&](IdString net) -> const ClockConstraint * {
+        auto found = ctx->nets.find(net);
+        return found == ctx->nets.end() ? nullptr : found->second->clkconstr.get();
+    };
+    for (int i = 0; i < int(domain_pairs.size()); i++) {
+        auto &dp = domain_pairs.at(i);
+        auto &launch = domains.at(dp.key.launch).key;
+        auto &capture = domains.at(dp.key.capture).key;
+        if (launch.is_async() || capture.is_async() || launch.clock == capture.clock)
+            continue;
+        const ClockConstraint *lc = clock_of(launch.clock), *cc = clock_of(capture.clock);
+        if (lc == nullptr || cc == nullptr || !delay_by_domain.count(i))
+            continue;
+        TimingResult::RelatedClockPath rp;
+        delay_t hold;
+        if (!get_clock_requirement(*lc, launch.edge == FALLING_EDGE, *cc, capture.edge == FALLING_EDGE,
+                                   rp.requirement, hold))
+            continue; // unrelated clocks: not timed
+        auto worst_endpoint = get_worst_eps(i, 1);
+        if (worst_endpoint.empty())
+            continue;
+        rp.launch = ClockEvent{launch.clock, launch.edge};
+        rp.capture = ClockEvent{capture.clock, capture.edge};
+        rp.delay = delay_by_domain.at(i);
+        rp.false_path = is_clock_false_path(launch.clock, capture.clock);
+        rp.path = build_critical_path_report(i, worst_endpoint.at(0), true);
+        related.push_back(std::move(rp));
+    }
+    std::sort(related.begin(), related.end(), [](const auto &a, const auto &b) {
+        return (a.requirement - a.delay) < (b.requirement - b.delay);
+    });
 }
 
 void TimingAnalyser::build_slack_histogram_report()

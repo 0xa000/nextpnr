@@ -541,6 +541,19 @@ struct TimingResult
 
     // Min delay violations, only hold time for now
     std::vector<CriticalPath> min_delay_violations;
+
+    // Paths between related clocks (clocks with a fixed phase relationship, see
+    // ClockRelation), timed against the actual edge separation. Only filled in
+    // when the "timing/reportRelatedClocks" setting is enabled.
+    struct RelatedClockPath
+    {
+        ClockEvent launch, capture;
+        delay_t requirement = 0; // setup requirement (edge separation)
+        delay_t delay = 0;       // worst data path delay, from launch edge
+        bool false_path = false; // excluded by a timing exception
+        CriticalPath path;
+    };
+    std::vector<RelatedClockPath> related_clock_paths;
 };
 
 // Represents the contents of a non-leaf cell in a design

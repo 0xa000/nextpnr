@@ -152,6 +152,7 @@ struct TimingAnalyser
     std::vector<CriticalPath> get_min_delay_violations();
 
     dict<domain_id_t, delay_t> max_delay_by_domain_pairs();
+    void build_related_clock_reports(const dict<domain_id_t, delay_t> &delay_by_domain);
 
     // get the N worst endpoints for a given domain pair
     std::vector<CellPortKey> get_worst_eps(domain_id_t domain_pair, int count);
@@ -239,6 +240,7 @@ struct TimingAnalyser
         DelayPair period{0};
         delay_t worst_setup_slack, worst_hold_slack;
     };
+    bool is_clock_false_path(IdString launch_clock, IdString capture_clock) const;
 
     // Period budget of a domain pair: its period, or for a cross-clock pair the faster clock's period.
     delay_t domain_pair_budget(const PerDomainPair &dp) const;

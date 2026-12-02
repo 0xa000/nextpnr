@@ -404,6 +404,43 @@ static void log_histogram(Context *ctx, TimingResult &result)
                  (bins[i] * bar_width) % max_freq > 0 ? '+' : ' ');
 }
 
+static void log_related_clocks(Context *ctx, TimingResult &result)
+{
+    if (result.related_clock_paths.empty())
+        return;
+    log_break();
+    log_info("Paths between related clocks (setup, against the edge separation):\n");
+    int width = 0;
+    for (auto &rp : result.related_clock_paths)
+        width = std::max(width, int(clock_event_name(ctx, rp.launch).size()));
+    int violations = 0;
+    for (auto &rp : result.related_clock_paths) {
+        delay_t slack = rp.requirement - rp.delay;
+        const char *status = rp.false_path ? "false path" : (slack < 0 ? "VIOLATED" : "met");
+        if (!rp.false_path && slack < 0)
+            violations++;
+        log_info("  %s -> %s: requirement %7.3f ns, path %7.3f ns, slack %8.3f ns (%s)\n",
+                 clock_event_name(ctx, rp.launch, width).c_str(), clock_event_name(ctx, rp.capture).c_str(),
+                 ctx->getDelayNS(rp.requirement), ctx->getDelayNS(rp.delay), ctx->getDelayNS(slack), status);
+    }
+    for (auto &rp : result.related_clock_paths) {
+        if (rp.false_path || rp.requirement >= rp.delay || rp.path.segments.empty())
+            continue;
+        log_info("  Worst path %s -> %s:\n", clock_event_name(ctx, rp.launch).c_str(),
+                 clock_event_name(ctx, rp.capture).c_str());
+        log_info("      from %s.%s\n", rp.path.segments.front().to.first.c_str(ctx),
+                 rp.path.segments.front().to.second.c_str(ctx));
+        for (auto &seg : rp.path.segments)
+            if (seg.type == CriticalPath::Segment::Type::ROUTING && ctx->nets.count(seg.net))
+                log_info("       via net %s (fanout %d)\n", seg.net.c_str(ctx),
+                         int(ctx->nets.at(seg.net)->users.entries()));
+        log_info("        to %s.%s\n", rp.path.segments.back().to.first.c_str(ctx),
+                 rp.path.segments.back().to.second.c_str(ctx));
+    }
+    if (violations > 0)
+        log_warning("%d related clock pair(s) violate their setup requirement\n", violations);
+}
+
 void Context::log_timing_results(TimingResult &result, bool print_histogram, bool print_fmax, bool print_path,
                                  bool warn_on_failure)
 {
@@ -412,6 +449,9 @@ void Context::log_timing_results(TimingResult &result, bool print_histogram, boo
 
     if (print_fmax)
         log_fmax(this, result, warn_on_failure);
+
+    if (print_fmax)
+        log_related_clocks(this, result);
 
     if (print_histogram && !result.slack_histogram.empty())
         log_histogram(this, result);

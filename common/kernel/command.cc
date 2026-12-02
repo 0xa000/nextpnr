@@ -357,6 +357,9 @@ po::options_description CommandHandler::getGeneralOptions()
     general.add_options()("test", "check architecture database integrity");
     general.add_options()("freq", po::value<double>(), "set target frequency for design in MHz");
     general.add_options()("timing-allow-fail", "allow timing to fail in design");
+    general.add_options()("report-related-clocks",
+                          "report paths between related clocks (e.g. outputs of the same PLL) against their actual "
+                          "edge separation; report only, does not affect placement or routing");
     general.add_options()("no-tmdriv", "disable timing-driven placement");
     general.add_options()("sdc", po::value<std::string>(), "Generic timing constraints SDC file to load");
     general.add_options()("sdf", po::value<std::string>(), "SDF delay back-annotation file to write");
@@ -456,6 +459,9 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("timing/ignoreRelClk")] = true;
     }
 
+    if (vm.count("report-related-clocks")) {
+        ctx->settings[ctx->id("timing/reportRelatedClocks")] = true;
+    }
     if (vm.count("timing-allow-fail")) {
         ctx->settings[ctx->id("timing/allowFail")] = true;
     }
