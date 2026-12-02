@@ -681,7 +681,7 @@ dict<domain_id_t, delay_t> TimingAnalyser::max_delay_by_domain_pairs()
             auto &req = ep_port.required.at(capture_id);
 
             for (auto &[launch_id, arr] : ep_port.arrival) {
-                const auto &launch = domains.at(capture_id);
+                const auto &launch = domains.at(launch_id);
 
                 auto dp = domain_pair_id(launch_id, capture_id);
 
