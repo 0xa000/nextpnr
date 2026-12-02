@@ -494,6 +494,10 @@ void XilinxPacker::generate_constraints()
                 double period_in_div = period_in * int_or_default(ci->params, id_DIVCLK_DIVIDE, 1);
 
                 const NetInfo *clkfb = ci->getPort(id_CLKFBIN);
+                // feedback may be routed through a global buffer (deskewed feedback)
+                if (clkfb && clkfb->driver.cell && clkfb->driver.cell != ci &&
+                    clkfb->driver.cell->type == id_BUFGCTRL && clkfb->driver.port == id_O)
+                    clkfb = clkfb->driver.cell->getPort(id_I0);
                 if (!clkfb || clkfb->driver.cell != ci)
                     continue;
                 const std::string &clkfb_port = clkfb->driver.port.str(ctx);
@@ -516,18 +520,19 @@ void XilinxPacker::generate_constraints()
                 log_info("    Derived VCO frequency %.1f MHz for PLL '%s'\n", vco_freq, ci->name.c_str(ctx));
 
                 for (int i = 0; i <= 6; i++) {
-                    auto port = ctx->idf("CLKOUT%d", i);
-                    if (!ci->getPort(port))
-                        continue;
-                    set_constraint(
-                            ci, port,
-                            simple_clk_contraint(
-                                    vco_period *
-                                    float_or_default(
-                                            ci,
-                                            ctx->idf("CLKOUT%d_DIVIDE%s", i,
-                                                     (ci->type == id_MMCME2_ADV_MMCME2_ADV && i == 0) ? "_F" : ""),
-                                            1)));
+                    double divide = float_or_default(
+                            ci,
+                            ctx->idf("CLKOUT%d_DIVIDE%s", i,
+                                     (ci->type == id_MMCME2_ADV_MMCME2_ADV && i == 0) ? "_F" : ""),
+                            1);
+                    for (bool inverted : {false, true}) {
+                        if (inverted && (ci->type != id_MMCME2_ADV_MMCME2_ADV || i > 3))
+                            continue; // only MMCM CLKOUT0..3 have complementary outputs
+                        auto port = ctx->idf(inverted ? "CLKOUT%dB" : "CLKOUT%d", i);
+                        if (!ci->getPort(port))
+                            continue;
+                        set_constraint(ci, port, simple_clk_contraint(vco_period * divide));
+                    }
                 }
             }
         }
