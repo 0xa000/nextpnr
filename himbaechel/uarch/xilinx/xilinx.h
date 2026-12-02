@@ -162,6 +162,10 @@ struct XilinxImpl : HimbaechelAPI
 
     virtual std::string getDefaultRouter() const override { return "router2"; };
 
+    // Timing of LUTs used as shift registers or distributed RAM (see xilinx.cc)
+    TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const override;
+    TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override;
+
     // Misc utility functions
     const XlnxTileInstExtraDataPOD *tile_extra_data(int tile) const;
     IdString bel_tile_type(BelId bel) const;

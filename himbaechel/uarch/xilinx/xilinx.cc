@@ -689,6 +689,57 @@ void XilinxImpl::assign_cell_tags()
     }
 }
 
+// The chipdb has a single timing entry for SLICE_LUTX, shared by LUTs used as
+// logic, shift register (SRL) and distributed RAM. It cannot carry a clock-to-
+// output arc (that would make every logic LUT a register), and has setup only
+// on DI1. So for SRL/LUTRAM cells the output is a register output clocked by
+// CLK and both data inputs are register inputs; A->O stays combinational (the
+// read address). Values: Vivado 2023.2 timing arcs for xc7a100t-2
+// (SRL16E CLK->Q 1.345/0.490 ns, D setup 0.050 hold 0.215; RAMD32/RAMD64E
+// CLK->O 1.109/0.398 ns, I setup 0.602 hold 0.296, worst of the variants).
+// TODO: move into the chipdb as SLICE_LUTX_SRL / SLICE_LUTX_DRAM cell timing
+// variants selected through timing_index (like the BRAM variants).
+static bool is_lut_srl_or_dram(const CellInfo *cell, bool &srl)
+{
+    if (cell->type != id_SLICE_LUTX)
+        return false;
+    srl = cell->attrs.count(id_X_LUT_AS_SRL);
+    return srl || cell->attrs.count(id_X_LUT_AS_DRAM);
+}
+
+TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+{
+    bool srl;
+    if (is_lut_srl_or_dram(cell, srl) && cell->getPort(id_CLK) != nullptr) {
+        if (port == id_O6 || port == id_O5 || port == id_DI1 || port == id_DI2) {
+            clockInfoCount = 1;
+            return (port == id_O6 || port == id_O5) ? TMG_REGISTER_OUTPUT : TMG_REGISTER_INPUT;
+        }
+    }
+    return ctx->get_port_timing_class_default(cell, port, clockInfoCount);
+}
+
+TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdString port, int index) const
+{
+    bool srl;
+    if (is_lut_srl_or_dram(cell, srl) && (port == id_O6 || port == id_O5 || port == id_DI1 || port == id_DI2)) {
+        TimingClockingInfo info;
+        info.clock_port = id_CLK;
+        info.edge = RISING_EDGE;
+        if (srl) {
+            info.clockToQ = DelayQuad(490, 1345);
+            info.setup = DelayPair(50);
+            info.hold = DelayPair(215);
+        } else {
+            info.clockToQ = DelayQuad(398, 1109);
+            info.setup = DelayPair(602);
+            info.hold = DelayPair(296);
+        }
+        return info;
+    }
+    return ctx->get_port_clocking_info_default(cell, port, index);
+}
+
 void XilinxImpl::index_control_sets()
 {
     idict<FFControlSet> control_sets;
