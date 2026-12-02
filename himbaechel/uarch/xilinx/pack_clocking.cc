@@ -397,8 +397,16 @@ void XilinxPacker::generate_constraints()
 
     pool<IdString> user_constrained, changed_nets;
     for (auto &net : ctx->nets) {
-        if (net.second->clkconstr != nullptr)
+        if (net.second->clkconstr != nullptr) {
             user_constrained.insert(net.first);
+            // a user-constrained clock is the root of its own relation group, until
+            // it turns out to be derivable from another clock (see set_constraint)
+            auto &rel = net.second->clkconstr->relation;
+            rel.root = net.first;
+            rel.root_period = net.second->clkconstr->period.minDelay();
+            rel.period = ClockRatio(1);
+            rel.offset = ClockRatio(0);
+        }
         changed_nets.insert(net.first);
     }
     auto get_period = [&](CellInfo *ci, IdString port, delay_t &period) {
@@ -411,11 +419,12 @@ void XilinxPacker::generate_constraints()
         return true;
     };
 
-    auto simple_clk_contraint = [&](delay_t period) {
+    auto simple_clk_contraint = [&](delay_t period, const ClockRelation &relation = ClockRelation()) {
         auto constr = std::unique_ptr<ClockConstraint>(new ClockConstraint());
         constr->low = DelayPair(period / 2);
         constr->high = DelayPair(period / 2);
         constr->period = DelayPair(period);
+        constr->relation = relation;
 
         return constr;
     };
@@ -431,6 +440,8 @@ void XilinxPacker::generate_constraints()
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
                             MHz(to->clkconstr->period.min_delay), to->name.c_str(ctx), MHz(constr->period.min_delay));
+            else if (constr->relation.valid() && to->clkconstr->relation.root == to->name)
+                to->clkconstr->relation = constr->relation; // same clock, now known to be derived
             return;
         }
         to->clkconstr = std::move(constr);
@@ -453,6 +464,8 @@ void XilinxPacker::generate_constraints()
                             "%.1f MHz.\n",
                             MHz(to->clkconstr->period.minDelay()), to->name.c_str(ctx),
                             MHz(delay_t(from->clkconstr->period.minDelay() / ratio)));
+            else if (ratio == 1.0 && from->clkconstr->relation.valid() && to->clkconstr->relation.root == to->name)
+                to->clkconstr->relation = from->clkconstr->relation; // same clock, now known to be derived
             return;
         }
         to->clkconstr = std::unique_ptr<ClockConstraint>(new ClockConstraint());
@@ -460,6 +473,8 @@ void XilinxPacker::generate_constraints()
         to->clkconstr->high = DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->high.min_delay) / ratio));
         to->clkconstr->period =
                 DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->period.min_delay) / ratio));
+        if (ratio == 1.0)
+            to->clkconstr->relation = from->clkconstr->relation;
         log_info("    Derived frequency constraint of %.1f MHz for net %s\n", MHz(to->clkconstr->period.minDelay()),
                  to->name.c_str(ctx));
         changed_nets.insert(to->name);
@@ -519,22 +534,95 @@ void XilinxPacker::generate_constraints()
                 double vco_freq = MHz(vco_period);
                 log_info("    Derived VCO frequency %.1f MHz for PLL '%s'\n", vco_freq, ci->name.c_str(ctx));
 
+                // Exact relation of the VCO to the root clock of the input. Outputs are
+                // phase-aligned to the input clock (compensated feedback), shifted by their
+                // own phase and back by the feedback phase. Multiply/divide values of MMCMs
+                // and phases are quantised to 1/8 VCO period, as in the hardware.
+                ClockRelation in_rel = ctx->nets.at(ci->getPort(id_CLKIN1)->name)->clkconstr->relation;
+                bool related = in_rel.valid();
+                ClockRatio vco_ratio, fb_offset;
+                if (related) {
+                    ClockRatio fb_mult = ClockRatio::from_double(feedback_div, 8);
+                    vco_ratio = in_rel.period * ClockRatio(int_or_default(ci->params, id_DIVCLK_DIVIDE, 1)) / fb_mult;
+                    double fb_phase = float_or_default(
+                            ci, clkfb_port == "CLKFBOUT" ? ctx->id("CLKFBOUT_PHASE") : ctx->id(clkfb_port + "_PHASE"), 0);
+                    fb_offset = vco_ratio * ClockRatio::from_double(fb_phase / 360.0 * fb_mult.value(), 8);
+                    related = vco_ratio.valid() && fb_offset.valid();
+                }
+
                 for (int i = 0; i <= 6; i++) {
                     double divide = float_or_default(
                             ci,
                             ctx->idf("CLKOUT%d_DIVIDE%s", i,
                                      (ci->type == id_MMCME2_ADV_MMCME2_ADV && i == 0) ? "_F" : ""),
                             1);
+                    ClockRelation rel;
+                    if (related) {
+                        ClockRatio div = ClockRatio::from_double(divide, 8);
+                        double phase = float_or_default(ci, ctx->idf("CLKOUT%d_PHASE", i), 0);
+                        rel.root = in_rel.root;
+                        rel.root_period = in_rel.root_period;
+                        rel.period = vco_ratio * div;
+                        rel.offset = (in_rel.offset + vco_ratio * ClockRatio::from_double(phase / 360.0 * div.value(), 8) -
+                                      fb_offset)
+                                             .mod(rel.period);
+                        if (!rel.valid())
+                            rel = ClockRelation();
+                    }
                     for (bool inverted : {false, true}) {
                         if (inverted && (ci->type != id_MMCME2_ADV_MMCME2_ADV || i > 3))
                             continue; // only MMCM CLKOUT0..3 have complementary outputs
                         auto port = ctx->idf(inverted ? "CLKOUT%dB" : "CLKOUT%d", i);
                         if (!ci->getPort(port))
                             continue;
-                        set_constraint(ci, port, simple_clk_contraint(vco_period * divide));
+                        ClockRelation port_rel = rel;
+                        if (inverted && port_rel.valid())
+                            port_rel.offset = (port_rel.offset + port_rel.period * ClockRatio(1, 2)).mod(port_rel.period);
+                        set_constraint(ci, port, simple_clk_contraint(vco_period * divide, port_rel));
                     }
                 }
             }
+        }
+    }
+
+    // Report the related clock groups found and the edge separation between their
+    // members (the setup requirement for paths between them). One representative
+    // net per distinct (root, period, offset).
+    std::vector<std::pair<IdString, const ClockConstraint *>> distinct;
+    for (auto &net : ctx->nets) {
+        const ClockConstraint *cc = net.second->clkconstr.get();
+        if (cc == nullptr || !cc->relation.valid())
+            continue;
+        bool seen = false;
+        for (auto &d : distinct)
+            if (d.second->relation.root == cc->relation.root && d.second->relation.period == cc->relation.period &&
+                d.second->relation.offset == cc->relation.offset)
+                seen = true;
+        if (!seen)
+            distinct.emplace_back(net.first, cc);
+    }
+    std::sort(distinct.begin(), distinct.end(), [&](const auto &a, const auto &b) {
+        if (a.second->relation.root != b.second->relation.root)
+            return a.second->relation.root.str(ctx) < b.second->relation.root.str(ctx);
+        return a.second->period.minDelay() > b.second->period.minDelay();
+    });
+    for (auto &a : distinct) {
+        int members = 0;
+        for (auto &b : distinct)
+            members += (b.second->relation.root == a.second->relation.root);
+        if (members < 2)
+            continue;
+        log_info("    Related clock %s: %.3f ns, first edge %.3f ns (root %s)\n", a.first.c_str(ctx),
+                 ctx->getDelayNS(a.second->period.minDelay()),
+                 a.second->relation.offset.value() * ctx->getDelayNS(a.second->relation.root_period),
+                 a.second->relation.root.c_str(ctx));
+        for (auto &b : distinct) {
+            if (&a == &b)
+                continue;
+            delay_t setup, hold;
+            if (get_clock_requirement(*a.second, false, *b.second, false, setup, hold))
+                log_info("        -> %s: setup requirement %.3f ns, hold %.3f ns\n", b.first.c_str(ctx),
+                         ctx->getDelayNS(setup), ctx->getDelayNS(hold));
         }
     }
 }
