@@ -66,6 +66,12 @@ struct BaseCtx
     dict<IdString, std::unique_ptr<NetInfo>> nets;
     dict<IdString, std::unique_ptr<CellInfo>> cells;
 
+    // Timing exceptions between clocks (e.g. XDC set_false_path -from/-to
+    // [get_clocks]), as (launch clock net, capture clock net). An exception
+    // applies to every net carrying the same clock, so a clock named on a PLL
+    // output pin also covers the buffered net that reaches the flip-flops.
+    std::vector<std::pair<IdString, IdString>> clock_false_paths;
+
     // Hierarchical (non-leaf) cells by full path
     dict<IdString, HierarchicalCell> hierarchy;
     // This is the root of the above structure

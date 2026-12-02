@@ -139,6 +139,65 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         return tgt_nets;
     };
 
+    // Named clocks (create_clock -name, create_generated_clock -name) -> nets
+    dict<std::string, std::vector<IdString>> clock_nets_by_name;
+
+    // [get_pins a/b/cell/PORT] -> net on that cell pin. Hierarchy separators in
+    // the netlist may be '.' instead of '/', and names may be lowercased.
+    auto get_pin_nets = [&](std::string str) {
+        std::vector<NetInfo *> tgt_nets;
+        if (str.size() < 2 || str.front() != '[' || str.back() != ']')
+            return tgt_nets;
+        auto split = split_to_args(str.substr(1, str.size() - 2), false);
+        if (split.size() < 2 || split.front() != "get_pins")
+            return tgt_nets;
+        std::string pin = strip_quotes(split.at(1));
+        size_t sep = pin.rfind('/');
+        if (sep == std::string::npos)
+            return tgt_nets;
+        std::string cell = pin.substr(0, sep), port = pin.substr(sep + 1);
+        std::vector<std::string> candidates{cell, boost::algorithm::replace_all_copy(cell, "/", ".")};
+        candidates.push_back(boost::algorithm::to_lower_copy(candidates.back()));
+        for (auto &cand : candidates) {
+            auto found = ctx->cells.find(ctx->id(cand));
+            if (found == ctx->cells.end())
+                continue;
+            NetInfo *net = found->second->getPort(ctx->id(port));
+            if (net == nullptr)
+                net = found->second->getPort(ctx->id(boost::algorithm::to_upper_copy(port)));
+            if (net != nullptr)
+                tgt_nets.push_back(net);
+            break;
+        }
+        return tgt_nets;
+    };
+
+    // [get_clocks {a b}] / [get_clocks a] -> clock nets (by clock name, or net name)
+    auto get_clock_nets = [&](std::string str, std::vector<IdString> &out) {
+        if (str.size() < 2 || str.front() != '[' || str.back() != ']')
+            return false;
+        auto split = split_to_args(str.substr(1, str.size() - 2), true);
+        if (split.size() < 2 || split.front() != "get_clocks")
+            return false;
+        for (size_t i = 1; i < split.size(); i++) {
+            std::string names = split.at(i);
+            if (!names.empty() && names.front() == '{' && names.back() == '}')
+                names = names.substr(1, names.size() - 2);
+            for (auto &name : split_to_args(names, false)) {
+                name = strip_quotes(name);
+                if (clock_nets_by_name.count(name)) {
+                    for (auto n : clock_nets_by_name.at(name))
+                        out.push_back(n);
+                } else if (ctx->getNetByAlias(ctx->id(name)) != nullptr) {
+                    out.push_back(ctx->getNetByAlias(ctx->id(name))->name);
+                } else {
+                    log_warning("no clock named '%s' (on line %d)\n", name.c_str(), lineno);
+                }
+            }
+        }
+        return true;
+    };
+
     while (std::getline(in, line)) {
         ++lineno;
         // Trim comments, from # until end of the line
@@ -208,12 +267,15 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         } else if (cmd == "create_clock") {
             double period = 0;
             bool got_period = false;
+            std::string clock_name;
             int cursor = 1;
             for (cursor = 1; cursor < int(arguments.size()); cursor++) {
                 std::string opt = arguments.at(cursor);
                 if (opt == "-add") {
                     log_warning("ignoring unsupported XDC option '%s' (on line %d)\n", opt.c_str(), lineno);
-                } else if (opt == "-name" || opt == "-waveform") {
+                } else if (opt == "-name" && cursor + 1 < int(arguments.size())) {
+                    clock_name = strip_quotes(arguments.at(++cursor));
+                } else if (opt == "-waveform") {
                     log_warning("ignoring unsupported XDC option '%s' (on line %d)\n", opt.c_str(), lineno);
                     cursor++;
                 } else if (opt == "-period") {
@@ -251,7 +313,57 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 n->clkconstr->period = DelayPair(ctx->getDelayFromNS(period));
                 n->clkconstr->high = DelayPair(ctx->getDelayFromNS(period / 2));
                 n->clkconstr->low = DelayPair(ctx->getDelayFromNS(period / 2));
+                if (!clock_name.empty())
+                    clock_nets_by_name[clock_name].push_back(n->name);
             }
+        } else if (cmd == "create_generated_clock") {
+            // The frequency and phase of generated clocks are derived from the clock
+            // generator's parameters; this only records the name, so that the clock
+            // can be referred to by [get_clocks] in timing exceptions.
+            std::string clock_name;
+            std::vector<NetInfo *> dest;
+            for (int cursor = 1; cursor < int(arguments.size()); cursor++) {
+                const std::string &opt = arguments.at(cursor);
+                if (opt == "-name" && cursor + 1 < int(arguments.size()))
+                    clock_name = strip_quotes(arguments.at(++cursor));
+                else if (opt == "-source" || opt == "-master_clock" || opt == "-divide_by" ||
+                         opt == "-multiply_by" || opt == "-edges" || opt == "-edge_shift" || opt == "-duty_cycle")
+                    cursor++;
+                else if (!opt.empty() && opt.front() == '[') {
+                    auto nets = get_pin_nets(opt);
+                    if (nets.empty() && opt.find("get_pins") == std::string::npos)
+                        nets = get_nets(opt);
+                    if (nets.empty())
+                        log_warning("found create_generated_clock with no nets matching '%s' (on line %d)\n",
+                                    opt.c_str(), lineno);
+                    dest.insert(dest.end(), nets.begin(), nets.end());
+                }
+            }
+            if (clock_name.empty() && dest.size() == 1)
+                clock_name = dest.front()->name.str(ctx);
+            for (auto n : dest)
+                clock_nets_by_name[clock_name].push_back(n->name);
+        } else if (cmd == "set_false_path") {
+            std::vector<IdString> from, to;
+            bool ok = true;
+            for (int cursor = 1; cursor < int(arguments.size()); cursor++) {
+                const std::string &opt = arguments.at(cursor);
+                if ((opt == "-from" || opt == "-to") && cursor + 1 < int(arguments.size()))
+                    ok &= get_clock_nets(arguments.at(++cursor), opt == "-from" ? from : to);
+                else if (opt == "-setup" || opt == "-hold")
+                    continue; // both are covered: the pair is excluded entirely
+                else
+                    ok = false;
+            }
+            if (!ok || from.empty() || to.empty()) {
+                log_warning("ignoring set_false_path: only '-from [get_clocks ..] -to [get_clocks ..]' is supported "
+                            "(on line %d)\n",
+                            lineno);
+                goto nextline;
+            }
+            for (auto f : from)
+                for (auto t : to)
+                    ctx->clock_false_paths.emplace_back(f, t);
         } else {
             log_warning("ignoring unsupported XDC command '%s' (on line %d)\n", cmd.c_str(), lineno);
         }
